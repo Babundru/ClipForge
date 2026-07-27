@@ -1,0 +1,32 @@
+# Local config
+.env
+
+# Generated artifacts
+cache/
+output/
+saved_clips/
+models/*.bin
+models/*.gguf
+models/*.tflite
+
+# Desktop launcher build (built by scripts/build_exe.ps1; contains
+# machine-specific absolute paths in the generated .spec)
+build/
+ClipForge.exe
+
+# whisper.cpp build tree (created by the install script)
+whisper.cpp/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

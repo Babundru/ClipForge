@@ -1,0 +1,27 @@
+# ClipForge runtime dependencies.
+# Tested target: Python 3.11 (recommended). See README for 3.12/3.13 notes —
+# MediaPipe wheels lag the newest CPython releases.
+
+yt-dlp>=2024.8.6
+faster-whisper>=1.0.3
+openai>=1.30.0
+ffmpeg-python>=0.2.0
+opencv-python>=4.8.0
+mediapipe>=0.10.9
+gradio>=4.44.0
+python-dotenv>=1.0.1
+# Desktop app window (app.py / ClipForge.exe) — Edge WebView2 native window.
+pywebview>=5.0
+
+# Build-only: compiles launcher/clipforge_launcher.py into ClipForge.exe
+# (scripts/build_exe.ps1). Not needed to run the app.
+# pyinstaller>=6.0
+
+# Recent MediaPipe/OpenCV wheels support the NumPy 2.x ABI. If you hit an
+# import-time ABI error on an older MediaPipe, pin `numpy<2.0`.
+numpy>=1.24
+
+# Optional — chat-reaction OCR for gaming streams (CONTENT_MODE=gaming +
+# CHAT_OCR_ENABLED=1). Also needs a system Tesseract install (and TESSERACT_BIN
+# set if it isn't on PATH). Left commented so the core install stays light.
+# pytesseract>=0.3.10
