@@ -221,15 +221,17 @@ def render_strip(
     track: Optional["LoudnessTrack"],
     start: float,
     end: float,
-    out_path: str,
     *,
     width: int = 460,
     height: int = 54,
 ) -> Optional[str]:
-    """Draw the audio energy across ``[start, end]`` as a small transparent PNG.
+    """Draw the audio energy across ``[start, end]`` as a ``data:`` PNG URI.
 
     Shown under each review clip so it's obvious where the peak sits — i.e. which
-    edge to trim. Best-effort: returns None if there's nothing to draw.
+    edge to trim. Returned inline rather than as a file: at ~2 KB it costs less
+    than the HTTP round trip, and it keeps these purely decorative images out of
+    the preview cache (nothing to clean up, nothing to serve). Best-effort:
+    returns None if there's nothing to draw.
     """
     if track is None or end <= start:
         return None
@@ -237,6 +239,8 @@ def render_strip(
     if not vals:
         return None
     try:
+        import base64
+
         import cv2
         import numpy as np
     except ImportError:
@@ -257,6 +261,7 @@ def render_strip(
         colour = (255, 132, 10, 235) if abs(x - peak_x) <= 1 else (255, 178, 90, 170)
         img[height - 2 - h: height - 2, x] = colour
 
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    return str(out) if cv2.imwrite(str(out), img) else None
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        return None
+    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")

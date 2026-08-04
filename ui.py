@@ -54,11 +54,18 @@ _FONTS = ["Arial", "Arial Black", "Impact", "Comic Sans MS", "Verdana",
 _ANIMATIONS = ["highlight", "box", "pop", "bounce", "fade", "karaoke", "none"]
 _PREVIEW_DIR = config.CACHE_DIR / "previews"
 
-# The glass theme is designed for light mode. Force it (Gradio otherwise follows
-# the OS, and dark mode renders dark form controls on our light glass).
-FORCE_LIGHT_HEAD = (
+# Gradio will only serve files from the launch cwd, the system temp dir, or an
+# explicit allowlist. Review previews and energy strips live under cache/ and
+# exported clips under saved_clips/, so declare both: relying on the cwd happening
+# to be the project root breaks the review grid (and the results gallery) whenever
+# the app is started from anywhere else.
+ALLOWED_PATHS = [str(config.CACHE_DIR), str(config.SAVED_DIR)]
+
+# The glass theme is designed for dark mode. Force it (Gradio otherwise follows
+# the OS, and light mode renders white form controls on our dark glass).
+FORCE_DARK_HEAD = (
     "<script>(function(){try{var u=new URL(window.location.href);"
-    "if(u.searchParams.get('__theme')!=='light'){u.searchParams.set('__theme','light');"
+    "if(u.searchParams.get('__theme')!=='dark'){u.searchParams.set('__theme','dark');"
     "window.location.replace(u.href);}}catch(e){}})();</script>"
 )
 
@@ -67,42 +74,61 @@ FORCE_LIGHT_HEAD = (
 GLASS_CSS = r"""
 /* ---------- base ---------- */
 #cf-app, .gradio-container { background: transparent !important;
-  max-width: 1200px !important; margin: 0 auto !important; }
+  max-width: 1280px !important; margin: 0 auto !important; }
 gradio-app, body {
-  background: linear-gradient(135deg,#d8e2ff 0%,#ecd9ff 48%,#ffd6ea 100%) !important;
+  /* Colour mesh as real background layers over the base — a ::before at
+     z-index:-1 renders behind the body background and never shows. */
+  background:
+    radial-gradient(46% 42% at 14% 12%, rgba(0,132,255,0.34), transparent 62%),
+    radial-gradient(48% 44% at 88% 8%,  rgba(140,72,255,0.32), transparent 62%),
+    radial-gradient(52% 46% at 18% 88%, rgba(255,46,132,0.24), transparent 64%),
+    radial-gradient(50% 44% at 92% 86%, rgba(0,220,170,0.20), transparent 64%),
+    radial-gradient(40% 36% at 54% 46%, rgba(255,170,60,0.10), transparent 68%),
+    #080a10 !important;
+  background-attachment:fixed !important;
   font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",system-ui,sans-serif !important;
   min-height:100vh;
 }
-body::before{
-  content:"";position:fixed;inset:-25%;z-index:-1;pointer-events:none;
-  background:
-    radial-gradient(40% 40% at 20% 22%, rgba(70,220,255,0.85), transparent 68%),
-    radial-gradient(44% 44% at 82% 16%, rgba(168,110,255,0.82), transparent 68%),
-    radial-gradient(48% 48% at 26% 82%, rgba(255,108,170,0.80), transparent 68%),
-    radial-gradient(44% 44% at 84% 80%, rgba(86,240,180,0.72), transparent 68%),
-    radial-gradient(36% 36% at 55% 50%, rgba(255,214,120,0.45), transparent 70%);
-  filter:blur(55px) saturate(160%);
-  /* static (no animation): a continuously-animated blurred full-screen layer
-     pegs the GPU. The mesh stays vibrant without motion. */
+/* Faint vignette so the cards read as floating above the mesh. Deliberately
+   STATIC: an animated blur/backdrop-filter layer this large pegs the GPU. */
+body::after{
+  content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:radial-gradient(130% 100% at 50% -10%, rgba(8,10,16,0.00), rgba(8,10,16,0.55) 78%);
 }
+.gradio-container{ position:relative; z-index:1; }
 
-/* text */
+/* ---------- text ---------- */
 .gradio-container, .gradio-container label, .gradio-container .prose,
 .gradio-container h1,.gradio-container h2,.gradio-container h3,
-.gradio-container p, .gradio-container span{ color:#1d1d1f !important; }
-/* darken secondary/helper text + recolour Gradio's accent to Apple blue so
-   checkboxes, radios and slider fills match the theme (default is orange). */
-.gradio-container{ --block-info-text-color:#5c5c66 !important;
-  --body-text-color-subdued:#6b6b73 !important;
-  --color-accent:#0a84ff !important; --color-accent-soft:rgba(10,132,255,0.18) !important;
-  --checkbox-background-color-selected:#0a84ff !important;
-  --checkbox-border-color-selected:#0a84ff !important;
-  --slider-color:#0a84ff !important; }
-.gradio-container input[type=checkbox], .gradio-container input[type=radio]{ accent-color:#0a84ff !important; }
+.gradio-container p, .gradio-container span, .gradio-container li{
+  color:#e9edf7 !important; }
+.gradio-container{
+  --block-info-text-color:#98a1b5 !important;
+  --body-text-color-subdued:#98a1b5 !important;
+  --body-text-color:#e9edf7 !important;
+  --color-accent:#3b9dff !important; --color-accent-soft:rgba(59,157,255,0.22) !important;
+  --checkbox-background-color-selected:#3b9dff !important;
+  --checkbox-border-color-selected:#3b9dff !important;
+  --checkbox-background-color:rgba(255,255,255,0.08) !important;
+  --checkbox-border-color:rgba(255,255,255,0.22) !important;
+  --slider-color:#3b9dff !important;
+  --border-color-primary:rgba(255,255,255,0.12) !important;
+  --background-fill-primary:transparent !important;
+  --background-fill-secondary:transparent !important;
+  --block-background-fill:transparent !important;
+  --panel-background-fill:transparent !important;
+  --input-background-fill:rgba(255,255,255,0.07) !important;
+}
+.gradio-container input[type=checkbox], .gradio-container input[type=radio]{
+  accent-color:#3b9dff !important; }
 
 /* hero */
-.hero h1{font-size:40px !important;font-weight:700 !important;letter-spacing:-0.02em;margin:4px 0 6px !important;}
-.hero p{ color:#5c5c66 !important; font-size:16px !important; }
+.hero h1{font-size:40px !important;font-weight:700 !important;letter-spacing:-0.02em;
+  margin:4px 0 6px !important;
+  background:linear-gradient(100deg,#ffffff 10%,#9fd0ff 55%,#c9a6ff 90%);
+  -webkit-background-clip:text; background-clip:text;
+  -webkit-text-fill-color:transparent; color:transparent !important;}
+.hero p{ color:#9aa4ba !important; font-size:15.5px !important; }
 
 /* ---------- glass cards ---------- */
 /* backdrop-filter lives on ::before, NOT the card itself, so the card does not
@@ -110,20 +136,21 @@ body::before{
    dropdown menus rendered inside it. */
 .glass-card{
   position:relative; background:transparent !important;
-  border:1px solid rgba(255,255,255,0.70) !important; border-radius:30px !important;
-  box-shadow:0 16px 50px rgba(31,38,135,0.20), inset 0 1px 0 rgba(255,255,255,0.9),
-             inset 0 -1px 0 rgba(255,255,255,0.18) !important;
+  border:1px solid rgba(255,255,255,0.13) !important; border-radius:26px !important;
+  box-shadow:0 20px 60px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.14),
+             inset 0 -1px 0 rgba(255,255,255,0.04) !important;
   padding:22px !important;
 }
 .glass-card::before{
   content:""; position:absolute; inset:0; z-index:-1; border-radius:inherit;
-  background:rgba(255,255,255,0.55);
-  backdrop-filter:blur(40px) saturate(190%); -webkit-backdrop-filter:blur(40px) saturate(190%);
+  background:linear-gradient(160deg, rgba(30,36,54,0.78), rgba(14,17,26,0.72));
+  backdrop-filter:blur(40px) saturate(150%); -webkit-backdrop-filter:blur(40px) saturate(150%);
 }
 .glass-inner{
-  background:rgba(255,255,255,0.32) !important; border:1px solid rgba(255,255,255,0.60) !important;
-  border-radius:22px !important; box-shadow:inset 0 1px 0 rgba(255,255,255,0.8) !important;
-  padding:6px 14px 14px !important; margin-top:8px;
+  background:rgba(255,255,255,0.045) !important;
+  border:1px solid rgba(255,255,255,0.10) !important;
+  border-radius:18px !important; box-shadow:inset 0 1px 0 rgba(255,255,255,0.08) !important;
+  padding:6px 14px 14px !important; margin-top:10px;
 }
 /* let the card glass show through gradio's inner wrappers */
 .glass-card .block, .glass-card .form, .glass-card .gr-group, .glass-card .panel,
@@ -132,83 +159,118 @@ body::before{
 
 /* ---------- fields ---------- */
 .gradio-container input[type=text], .gradio-container input[type=number],
-.gradio-container textarea, .gradio-container select,
-.gradio-container .wrap.svelte-1ipelgc, .gradio-container [data-testid="block-label"]+div input{
-  background:rgba(255,255,255,0.62) !important; border:1px solid rgba(255,255,255,0.78) !important;
-  border-radius:14px !important; color:#1d1d1f !important;
-  box-shadow:inset 0 1px 2px rgba(255,255,255,0.6) !important; }
-.gradio-container input::placeholder, .gradio-container textarea::placeholder{ color:#9a9aa2 !important; }
+.gradio-container input[type=password], .gradio-container textarea,
+.gradio-container select, .gradio-container .wrap.svelte-1ipelgc,
+.gradio-container [data-testid="block-label"]+div input{
+  background:rgba(255,255,255,0.07) !important;
+  border:1px solid rgba(255,255,255,0.14) !important;
+  border-radius:13px !important; color:#e9edf7 !important;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,0.30) !important; }
+.gradio-container input:focus, .gradio-container textarea:focus{
+  border-color:rgba(59,157,255,0.75) !important;
+  box-shadow:0 0 0 3px rgba(59,157,255,0.20) !important; outline:none !important; }
+.gradio-container input::placeholder, .gradio-container textarea::placeholder{
+  color:#6b7488 !important; }
+/* upload dropzone */
+.gradio-container .file-preview, .gradio-container [data-testid="block-label"],
+.gradio-container .upload-container, .gradio-container .wrap.center{
+  background:transparent !important; color:#c3cadb !important; }
+.gradio-container .upload-container .wrap, .gradio-container .dropzone{
+  border:1.5px dashed rgba(255,255,255,0.20) !important; border-radius:16px !important;
+  background:rgba(255,255,255,0.035) !important; }
 /* colour-picker swatch: Gradio renders a .dialog-button with inline bg colour;
-   keep that colour, just size it and give it a visible border (so white shows). */
-.gradio-container button.dialog-button{ width:100% !important; height:46px !important;
-  border-radius:14px !important; border:1px solid rgba(0,0,0,0.18) !important;
-  box-shadow:inset 0 1px 2px rgba(0,0,0,0.08) !important; cursor:pointer; }
+   keep that colour, just size it and give it a visible border. */
+.gradio-container button.dialog-button{ width:100% !important; height:44px !important;
+  border-radius:13px !important; border:1px solid rgba(255,255,255,0.28) !important;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,0.25) !important; cursor:pointer; }
 
 /* ---------- buttons ---------- */
-.gradio-container button{ border-radius:16px !important; font-weight:600 !important; }
+.gradio-container button{ border-radius:14px !important; font-weight:600 !important; }
 .gradio-container button.primary{
-  background:linear-gradient(135deg,#0a84ff,#0066ff) !important; color:#fff !important; border:none !important;
-  box-shadow:0 8px 22px rgba(10,132,255,0.45), inset 0 1px 0 rgba(255,255,255,0.45) !important;
+  background:linear-gradient(135deg,#3b9dff,#0a63e8) !important; color:#fff !important;
+  border:none !important;
+  box-shadow:0 10px 26px rgba(10,99,232,0.45), inset 0 1px 0 rgba(255,255,255,0.30) !important;
   transition:transform .15s ease, box-shadow .15s ease; }
 .gradio-container button.primary:hover{ transform:translateY(-2px);
-  box-shadow:0 12px 30px rgba(10,132,255,0.55) !important; }
+  box-shadow:0 14px 34px rgba(10,99,232,0.60) !important; }
+.gradio-container button.stop{
+  background:linear-gradient(135deg,#ff5f57,#d32f2f) !important; color:#fff !important;
+  border:none !important; box-shadow:0 8px 22px rgba(211,47,47,0.40) !important; }
 .gradio-container button.secondary,
-.gradio-container button:not(.primary):not(.dialog-button){
-  background:rgba(255,255,255,0.60) !important; color:#1d1d1f !important;
-  border:1px solid rgba(255,255,255,0.78) !important; box-shadow:inset 0 1px 0 rgba(255,255,255,0.8) !important; }
+.gradio-container button:not(.primary):not(.stop):not(.dialog-button){
+  background:rgba(255,255,255,0.08) !important; color:#e9edf7 !important;
+  border:1px solid rgba(255,255,255,0.14) !important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.08) !important; }
+.gradio-container button:not(.primary):not(.stop):not(.dialog-button):hover{
+  background:rgba(255,255,255,0.15) !important; }
+
+/* ---------- radios / checkboxes as pills ---------- */
+.gradio-container [data-testid="radio-group"] label,
+.gradio-container .gr-check-radio, .gradio-container fieldset label{
+  background:rgba(255,255,255,0.06) !important;
+  border:1px solid rgba(255,255,255,0.12) !important;
+  border-radius:12px !important; color:#dfe5f2 !important; }
 
 /* ---------- range sliders ---------- */
-.gradio-container input[type=range]{ -webkit-appearance:none; appearance:none; height:8px; border-radius:8px;
-  background:rgba(120,120,140,0.25) !important; }
-.gradio-container input[type=range]::-webkit-slider-thumb{ -webkit-appearance:none; width:22px; height:22px;
-  border-radius:50%; background:#fff; box-shadow:0 2px 6px rgba(0,0,0,0.25); cursor:pointer; margin-top:-7px; }
+.gradio-container input[type=range]{ -webkit-appearance:none; appearance:none;
+  height:6px; border-radius:8px; background:rgba(255,255,255,0.14) !important; }
+.gradio-container input[type=range]::-webkit-slider-thumb{ -webkit-appearance:none;
+  width:20px; height:20px; border-radius:50%; background:#fff;
+  box-shadow:0 2px 8px rgba(0,0,0,0.55); cursor:pointer; margin-top:-7px; }
 
-/* dropdown menu (open) — solid + high z-index so it's readable and on top */
+/* dropdown menu (open) — solid dark + high z-index so it reads and sits on top */
 .gradio-container ul[role="listbox"], .gradio-container .options{
-  z-index:9999 !important; background:#ffffff !important;
-  border:1px solid rgba(0,0,0,0.08) !important; border-radius:14px !important;
-  box-shadow:0 14px 44px rgba(31,38,135,0.28) !important; }
+  z-index:9999 !important; background:#161b28 !important;
+  border:1px solid rgba(255,255,255,0.14) !important; border-radius:13px !important;
+  box-shadow:0 18px 52px rgba(0,0,0,0.70) !important; }
 .gradio-container ul[role="listbox"] li, .gradio-container .options li,
-.gradio-container ul[role="listbox"] .item{ color:#1d1d1f !important; background:transparent !important; }
+.gradio-container ul[role="listbox"] .item{ color:#e9edf7 !important;
+  background:transparent !important; }
 .gradio-container ul[role="listbox"] li:hover, .gradio-container .options li:hover,
 .gradio-container ul[role="listbox"] li[aria-selected="true"],
-.gradio-container .options li.selected{ background:rgba(10,132,255,0.12) !important; }
+.gradio-container .options li.selected{ background:rgba(59,157,255,0.26) !important; }
 
-/* log (dark glass) */
+/* log (deepest layer of glass) */
 .logbox textarea{
-  background:rgba(20,22,30,0.78) !important; color:#cfeaff !important;
+  background:rgba(4,6,11,0.72) !important; color:#a9d8ff !important;
   font-family:ui-monospace,Menlo,Consolas,monospace !important; font-size:12.5px !important;
-  border:1px solid rgba(255,255,255,0.18) !important; border-radius:16px !important; }
+  border:1px solid rgba(255,255,255,0.10) !important; border-radius:14px !important; }
+/* status line reads as a chip rather than a bare input */
+.statusbox textarea, .statusbox input{
+  background:rgba(255,255,255,0.06) !important; color:#d7e6ff !important;
+  font-weight:600 !important; }
+
+/* Gradio's own footer is noise inside the desktop window */
+footer, .gradio-container footer{ display:none !important; }
 
 /* gallery */
-.glass-gallery, .glass-gallery .grid-wrap, .glass-gallery .preview{ background:transparent !important; border:none !important; }
-.glass-gallery img, .glass-gallery .thumbnail-item{ border-radius:16px !important; }
+.glass-gallery, .glass-gallery .grid-wrap, .glass-gallery .preview{
+  background:transparent !important; border:none !important; }
+.glass-gallery img, .glass-gallery .thumbnail-item{ border-radius:14px !important; }
 
 /* ---------- review clip cards ---------- */
-/* each clip is its own frosted card inside the review glass-card */
 .clip-card{
-  background:rgba(255,255,255,0.45) !important;
-  border:1px solid rgba(255,255,255,0.72) !important;
-  border-radius:22px !important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,0.85), 0 6px 18px rgba(31,38,135,0.10) !important;
+  background:rgba(255,255,255,0.05) !important;
+  border:1px solid rgba(255,255,255,0.11) !important;
+  border-radius:20px !important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.10), 0 10px 26px rgba(0,0,0,0.40) !important;
   padding:14px !important; margin:6px !important;
 }
 .clip-card .block, .clip-card .form, .clip-card .gap{
   background:transparent !important; border:none !important; box-shadow:none !important; }
-.clip-card video{ border-radius:14px !important; }
+.clip-card video{ border-radius:12px !important; background:#05070c !important; }
 .review-summary p, .review-summary h3{ margin:2px 0 !important; }
-/* per-clip audio energy strip: sits flush under the video, no image chrome */
-.level-strip, .level-strip .image-container, .level-strip img{
-  background:transparent !important; border:none !important; box-shadow:none !important; }
-.level-strip img{ width:100% !important; object-fit:fill !important; opacity:0.9; }
-.level-strip button{ display:none !important; }   /* download/fullscreen overlays */
+/* per-clip audio energy strip: sits flush under the video, no component chrome */
+.level-strip{ background:transparent !important; border:none !important;
+  box-shadow:none !important; margin:2px 0 0 !important; padding:0 !important;
+  min-height:0 !important; line-height:0; }
+.level-strip img.cf-strip{ display:block; width:100%; height:34px;
+  object-fit:fill; opacity:0.92; border-radius:6px; }
 /* compact trim rows: 4 small steppers per edge */
 .nudge-row{ gap:4px !important; align-items:center !important; margin:2px 0 !important; }
 .nudge-row button{ padding:4px 2px !important; font-size:12.5px !important; }
-.nudge-label p{ margin:0 !important; font-size:12.5px !important; color:#5c5c66 !important;
+.nudge-label p{ margin:0 !important; font-size:12.5px !important; color:#98a1b5 !important;
   min-width:42px; text-align:right; }
-
-.gradio-container input[type=checkbox]{ accent-color:#0a84ff; }
 """
 
 
@@ -275,7 +337,11 @@ def preview_caption(template, font, size, vpos, animation, hl_color,
             old.unlink()
         except OSError:
             pass
-    out = cap.render_preview(style, str(_PREVIEW_DIR / f"_ui_preview_{int(time.time()*1000)}.png"))
+    try:
+        out = cap.render_preview(
+            style, str(_PREVIEW_DIR / f"_ui_preview_{int(time.time()*1000)}.png"))
+    except Exception:
+        return None      # ffmpeg unavailable: show nothing, not a traceback
     return out
 
 
@@ -376,7 +442,7 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
      words, upper, bold, outline) = rest[4 * M:4 * M + 11]
 
     if not src or not clips:
-        yield "Run ① Find clips first.", "idle", 0, [], None, ""
+        yield "Run ① Find clips first.", "idle", 0, [], None, "", gr.update()
         return
     selected = []
     for i, c in enumerate(clips):
@@ -391,7 +457,8 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
                 cc["title"] = str(titles[i]).strip()
             selected.append(cc)
     if not selected:
-        yield "No clips kept — tick 'Keep' on at least one clip.", "idle", 0, [], None, ""
+        yield ("No clips kept — tick 'Keep' on at least one clip.", "idle", 0, [], None,
+               "", gr.update())
         return
 
     overrides = _overrides(font, size, vpos, animation, hl_color, text_color,
@@ -425,21 +492,25 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
             if len(lines) > 500:  # cap the buffer itself, not just the display
                 del lines[: len(lines) - 500]
             out_log = "\n".join(lines)
-            yield out_log, status, pct, gr.update(), gr.update(), gr.update()
+            yield (out_log, status, pct, gr.update(), gr.update(), gr.update(),
+                   gr.update())
         elif kind == "prog":
             stage, frac = payload
             status = f"{stage} — {int(frac * 100)}%"
             pct = _pct(_EXPORT_STAGE, stage, frac)
-            yield out_log, status, pct, gr.update(), gr.update(), gr.update()
+            yield (out_log, status, pct, gr.update(), gr.update(), gr.update(),
+                   gr.update())
         elif kind == "done":
             break
 
     if "error" in holder:
         err = holder["error"]
         if isinstance(err, Cancelled):
-            yield out_log + "\n\n⏹ Stopped by user.", "stopped", pct, [], None, "_Stopped by user._"
+            yield (out_log + "\n\n⏹ Stopped by user.", "stopped", pct, [], None,
+                   "_Stopped by user._", gr.update())
         else:
-            yield out_log + f"\n\n❌ FAILED: {err}", "error", pct, [], None, f"**Failed:** {err}"
+            yield (out_log + f"\n\n❌ FAILED: {err}", "error", pct, [], None,
+                   f"**Failed:** {err}", gr.update())
         return
 
     result = holder.get("result", {}) or {}
@@ -447,7 +518,8 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
     gallery = [(c["thumbnail_path"], f"#{c['rank']} · {c['score']} · {c['title']}")
                for c in rclips if c.get("thumbnail_path")]
     files = [c["path"] for c in rclips if c.get("path")]
-    yield out_log, f"done — exported {len(rclips)} clip(s)", 100, gallery, files, _results_md(rclips)
+    yield (out_log, f"done — exported {len(rclips)} clip(s)", 100, gallery, files,
+           _results_md(rclips), gr.update(visible=True))
 
 
 def _clip_preview(src, start, end):
@@ -506,29 +578,23 @@ def _clip_words(transcript, start, end, max_chars: int = 420) -> str:
     return text
 
 
-def _image_kwargs(**kw) -> dict:
-    """Keep only the gr.Image kwargs this Gradio build accepts.
+def _strip_html(loudness, start, end):
+    """Per-clip audio-energy graphic (where the peak sits → which edge to trim).
 
-    The energy strip is decorative, so a component flag that a given Gradio version
-    doesn't know about must not take the whole UI down at build time.
+    Inlined as a data URI in a gr.HTML rather than written out and served as a
+    gr.Image: it's ~2 KB of decoration, so a file on disk would cost a cache entry,
+    a cleanup rule and a round trip for nothing.
     """
-    import inspect
+    if loudness is None:
+        return ""
     try:
-        allowed = inspect.signature(gr.Image.__init__).parameters
-    except (TypeError, ValueError):  # pragma: no cover - defensive
-        return kw
-    return {k: v for k, v in kw.items() if k in allowed}
-
-
-def _strip_image(loudness, src, start, end):
-    """Per-clip audio-energy PNG (where the peak sits → which edge to trim)."""
-    if loudness is None or src is None:
-        return None
-    try:
-        out = pv.PREVIEW_DIR / f"{src.fingerprint}_{float(start):.1f}_{float(end):.1f}_lvl.png"
-        return au.render_strip(loudness, float(start), float(end), str(out))
+        uri = au.render_strip(loudness, float(start), float(end))
     except Exception:
-        return None
+        return ""
+    if not uri:
+        return ""
+    return (f'<img class="cf-strip" src="{uri}" alt="audio energy for this clip" '
+            f'title="Audio energy across the clip — the bright bar is the peak">')
 
 
 def _summary_line(n_clips: int, kept: int, total_s: float) -> str:
@@ -643,13 +709,13 @@ def populate_slots(clips, transcript, loudness=None, src=None):
                 gr.update(value=_dur_md(s, e)),
                 gr.update(value=f"_{c.get('reason', '')}_"),
                 gr.update(value=_clip_words(transcript, s, e)),
-                gr.update(value=_strip_image(loudness, src, s, e)),
+                gr.update(value=_strip_html(loudness, s, e)),
             ]
         else:
             out += [gr.update(visible=False), gr.update(), gr.update(value=""),
                     gr.update(value=None), gr.update(value=False),
                     gr.update(), gr.update(), gr.update(value=""),
-                    gr.update(), gr.update(value=""), gr.update(value=None)]
+                    gr.update(), gr.update(value=""), gr.update(value="")]
     return out
 
 
@@ -716,20 +782,24 @@ def build_demo() -> "gr.Blocks":
                 mode = gr.Radio(["cpu", "gpu"], value=config.get_compute_mode(),
                                 label="Compute mode",
                                 info="gpu = AMD (whisper.cpp Vulkan + h264_amf)")
-                with gr.Row():
-                    content_mode = gr.Radio(
-                        ["auto", "podcast", "gaming"], value=config.get_content_mode(),
-                        label="Content type",
-                        info="gaming = loud/funny moment detection + facecam layout", scale=3)
+                content_mode = gr.Radio(
+                    ["auto", "podcast", "gaming"], value=config.get_content_mode(),
+                    label="Content type",
+                    info="gaming = loud/funny moment detection + facecam layout")
+                with gr.Row(equal_height=True):
                     layout = gr.Dropdown(
                         ["auto", "stacked", "gameplay", "speaker"], value=config.get_layout(),
-                        label="Gaming layout", scale=2)
-                with gr.Row():
-                    model = gr.Dropdown(label="LM Studio model", choices=[], value=None, scale=4)
-                    refresh = gr.Button("⟳", scale=1, min_width=40)
+                        label="Gaming layout", scale=2, min_width=90)
+                    model = gr.Dropdown(label="LM Studio model", choices=[], value=None,
+                                        scale=3, min_width=110)
+                    refresh = gr.Button("⟳", scale=0, min_width=44)
                 with gr.Row():
                     captions = gr.Checkbox(value=True, label="Burn captions")
                     force = gr.Checkbox(value=False, label="Ignore cache")
+
+                with gr.Row():
+                    analyze_btn = gr.Button("① Find clips", variant="primary", scale=3)
+                    stop_btn = gr.Button("⏹ Stop", variant="stop", scale=1)
 
                 with gr.Accordion("🎯 Clip selection", open=False, elem_classes=["glass-inner"]):
                     top_n = gr.Slider(1, MAX_SLOTS, value=min(config.TOP_N_CLIPS, MAX_SLOTS),
@@ -743,11 +813,11 @@ def build_demo() -> "gr.Blocks":
                         info="podcast 25–70 s · gaming 30–90 s — untick to set your own")
                     with gr.Row():
                         min_len = gr.Slider(10, 90, value=int(config.MIN_CLIP_SECONDS),
-                                            step=5, label="Min length (s)", interactive=False)
+                                            step=5, label="Min (s)", interactive=False)
                         max_len = gr.Slider(20, 180, value=int(config.MAX_CLIP_SECONDS),
-                                            step=5, label="Max length (s)", interactive=False)
+                                            step=5, label="Max (s)", interactive=False)
 
-                with gr.Accordion("✏️ Caption studio", open=True, elem_classes=["glass-inner"]):
+                with gr.Accordion("✏️ Caption studio", open=False, elem_classes=["glass-inner"]):
                     template = gr.Dropdown(
                         cap.template_names(), value=default_style.name,
                         label="Template (Opus-style preset)")
@@ -756,10 +826,10 @@ def build_demo() -> "gr.Blocks":
                         animation = gr.Dropdown(_ANIMATIONS, value=d[3], label="Animation")
                     size = gr.Slider(40, 170, value=d[1], step=2, label="Font size")
                     vpos = gr.Slider(0, 1700, value=d[2], step=10,
-                                     label="Vertical position (px from bottom — higher = up the frame)")
+                                     label="Vertical position (px from bottom)")
                     with gr.Row():
-                        words = gr.Slider(1, 6, value=d[6], step=1, label="Max words / line")
-                        outline = gr.Slider(0, 16, value=d[9], step=1, label="Outline width")
+                        words = gr.Slider(1, 6, value=d[6], step=1, label="Words / line")
+                        outline = gr.Slider(0, 16, value=d[9], step=1, label="Outline")
                     with gr.Row():
                         hl_color = gr.ColorPicker(value=d[4], label="Highlight colour")
                         text_color = gr.ColorPicker(value=d[5], label="Text colour")
@@ -769,14 +839,11 @@ def build_demo() -> "gr.Blocks":
                     preview_btn = gr.Button("👁 Refresh preview")
                     preview_img = gr.Image(label="Live caption preview", height=300)
 
-                with gr.Row():
-                    analyze_btn = gr.Button("① Find clips", variant="primary", scale=3)
-                    stop_btn = gr.Button("⏹ Stop", variant="stop", scale=1)
-
             with gr.Column(scale=1, elem_classes=["glass-card"]):
-                status = gr.Textbox(label="Status", value="idle", interactive=False)
+                status = gr.Textbox(label="Status", value="idle", interactive=False,
+                                    elem_classes=["statusbox"])
                 progress = gr.Slider(0, 100, value=0, label="Overall progress", interactive=False)
-                log = gr.Textbox(label="Log", lines=18, max_lines=18,
+                log = gr.Textbox(label="Log", lines=22, max_lines=22,
                                  interactive=False, autoscroll=True, elem_classes=["logbox"])
 
         # ---- ② Review: preview raw cuts, trim length, cut clips, then export ----
@@ -802,11 +869,7 @@ def build_demo() -> "gr.Blocks":
                             _title = gr.Textbox(label="Title", lines=1,
                                                 placeholder="clip title (used in metadata)")
                             _vid = gr.Video(interactive=False, height=240)
-                            _strip = gr.Image(**_image_kwargs(
-                                show_label=False, height=54, interactive=False,
-                                container=False, show_download_button=False,
-                                show_fullscreen_button=False,
-                                elem_classes=["level-strip"]))
+                            _strip = gr.HTML(elem_classes=["level-strip"])
                             _dur = gr.Markdown()
                             with gr.Row():
                                 _keep = gr.Checkbox(value=True, label="Keep", scale=1)
@@ -844,7 +907,7 @@ def build_demo() -> "gr.Blocks":
                                        variant="primary", scale=3)
                 stop_btn2 = gr.Button("⏹ Stop", variant="stop", scale=1)
 
-        with gr.Column(elem_classes=["glass-card"]):
+        with gr.Column(visible=False, elem_classes=["glass-card"]) as results_section:
             gr.Markdown("## Results")
             gallery = gr.Gallery(label="Clips", columns=4, height="auto",
                                  object_fit="contain", elem_classes=["glass-gallery"])
@@ -909,14 +972,14 @@ def build_demo() -> "gr.Blocks":
         # populate_slots don't trigger an event cascade.
         for i, r in enumerate(clip_rows):
             bounds = [src_state, r["start"], r["end"]]
-            strip_in = [loudness_state, src_state, r["start"], r["end"]]
+            strip_in = [loudness_state, r["start"], r["end"]]
 
             def _wire_after_trim(ev):
                 """Every bound change refreshes the summary and the energy strip."""
                 return ev.then(
                     selection_summary, inputs=summary_inputs,
                     outputs=summary_md, queue=False,
-                ).then(_strip_image, inputs=strip_in, outputs=r["strip"], queue=False)
+                ).then(_strip_html, inputs=strip_in, outputs=r["strip"], queue=False)
 
             r["prev"].click(_clip_preview, inputs=bounds, outputs=r["vid"], queue=False)
             r["capprev"].click(
@@ -961,7 +1024,8 @@ def build_demo() -> "gr.Blocks":
         export_inputs += keeps + starts + ends + titles
         export_inputs += caption_controls
         export_btn.click(export_fn, inputs=export_inputs,
-                         outputs=[log, status, progress, gallery, files, results_md])
+                         outputs=[log, status, progress, gallery, files, results_md,
+                                  results_section])
 
         # Stop (queue=False so it fires immediately and the pipeline aborts).
         for _stop in (stop_btn, stop_btn2):
@@ -971,4 +1035,5 @@ def build_demo() -> "gr.Blocks":
 
 if __name__ == "__main__":
     # Gradio 6 takes css/head on launch() rather than the Blocks constructor.
-    build_demo().queue().launch(css=GLASS_CSS, head=FORCE_LIGHT_HEAD)
+    build_demo().queue().launch(css=GLASS_CSS, head=FORCE_DARK_HEAD,
+                                allowed_paths=ALLOWED_PATHS)

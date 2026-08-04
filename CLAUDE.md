@@ -60,6 +60,9 @@ areas — treat these as done, not in-flight:
   Gaming Phase 2 chat-reaction OCR is built and optional (`CHAT_OCR_ENABLED`).
 - **Caption template system** (Opus-style presets + full customization) with a
   live preview.
+- **Dark "Liquid Glass" UI**: dark translucent cards over a static colour mesh,
+  forced dark theme, primary action above the fold, config panels collapsed, and
+  the Results card hidden until an export produces something.
 - **Two-phase review flow** in the UI: ① *Find clips* (analyze → raw 480p
   previews, no captions) → user edits/keeps → ② *Export kept clips* (reframe +
   captions applied only at export).
@@ -255,7 +258,8 @@ in `analyze_fn`).
   wired via `_make_nudge(edge, delta)`) so both edges widen *and* shorten; an
   editable **title** textbox that flows into export/metadata; a **🎬 Captions**
   button (`preview.extract_captioned_clip`) that burns the live style into that
-  window; and an **audio-energy strip** (`audio.render_strip`) under the video.
+  window; and an **audio-energy strip** (`audio.render_strip` → a `data:` PNG URI
+  in a `gr.HTML`, not a file) under the video.
 - `selection_summary` recomputes the live "Keeping X / Y · total length" line
   from the slot values; it takes `[clips] + keeps + starts + ends` (each `MAX_SLOTS`
   long) — the slicing (`rest[0:M]`, `rest[M:2M]`, `rest[2M:3M]`) assumes that order.
@@ -367,13 +371,24 @@ process in mind:
 - **GPU/CSS**: never put an infinite CSS `animation` on a big `blur()` /
   `backdrop-filter` layer — it pegged the browser GPU to ~70%. The Liquid-Glass
   mesh background is intentionally static.
+- **The mesh must be a real `background`, not a `::before` at `z-index:-1`** — a
+  negative-z pseudo-element paints *behind* the body's own background and simply
+  never shows. It's layered radial-gradients on `gradio-app, body`.
+- **Dark mode forced** via a `head` redirect script (`FORCE_DARK_HEAD`); the glass
+  palette is dark-designed. `app.py` opens the window on `?__theme=dark` to match —
+  keep the two in sync or the first paint flashes the wrong theme.
+- **`allowed_paths` is required**: Gradio only serves files from the launch cwd,
+  the temp dir, or that allowlist. Review previews live in `cache/` and exports in
+  `saved_clips/`, so both are passed at `launch()` (`ui.ALLOWED_PATHS`). Without it
+  the review grid silently renders empty whenever the app starts from another
+  directory. Small decorative images (the energy strip) sidestep the whole problem
+  by being inline `data:` URIs instead of files.
 - **Gradio dropdowns + glass**: `backdrop-filter` on a card creates a stacking
   context that hides dropdown menus. It lives on `.glass-card::before`, not on
   the card. Keep it that way.
 - **Gradio ColorPicker** is a `button.dialog-button` with an inline `background`
   colour — exclude it from generic `button` background overrides
   (`:not(.dialog-button)`) or the swatch vanishes.
-- **Light mode forced** via a `head` redirect script (the glass is light-designed).
 - **h264_amf** rejects tiny resolutions (test with realistic sizes like
   1080×1920, not 64×64).
 - **Stop button**: a module-level `_CANCEL` `threading.Event` in `ui.py` (set with

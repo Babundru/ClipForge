@@ -70,13 +70,14 @@ def _start_server():
     # hands control back so we can run the native window on the main thread.
     demo.launch(
         css=ui.GLASS_CSS,
-        head=ui.FORCE_LIGHT_HEAD,
+        head=ui.FORCE_DARK_HEAD,
+        allowed_paths=ui.ALLOWED_PATHS,
         prevent_thread_lock=True,
         inbrowser=False,
         show_error=True,
         quiet=True,
     )
-    url = f"{demo.local_url.rstrip('/')}/?__theme=light"
+    url = f"{demo.local_url.rstrip('/')}/?__theme=dark"
     print(f"ClipForge UI at {url}")
     return demo, url
 

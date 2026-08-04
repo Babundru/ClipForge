@@ -454,4 +454,9 @@ def render_preview(style: CaptionStyle, out_path: str, log: LogFn = null_log) ->
     except subprocess.CalledProcessError as e:
         log(f"  preview failed: {e.stderr[-400:] if e.stderr else e}")
         return None
+    except OSError as e:
+        # ffmpeg missing from PATH raises here, not CalledProcessError — without
+        # this the UI surfaces a raw traceback instead of just skipping the preview.
+        log(f"  preview failed: cannot run {config.FFMPEG_BIN} ({e})")
+        return None
     return out_path if Path(out_path).exists() else None

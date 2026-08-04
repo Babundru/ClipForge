@@ -219,11 +219,14 @@ clips you keep are saved; transient previews of un-kept clips are deleted.
 
 ### The interface
 
-The UI offers file-upload **or** URL input, a **CPU/GPU radio**, a **model
-dropdown auto-populated from LM Studio**, live per-stage progress, a log panel,
-a **🎯 Clip selection panel** (clip count, swappable alternates, min/max clip
+A dark "Liquid Glass" interface: translucent cards over a soft colour mesh. It
+offers file-upload **or** URL input, a **CPU/GPU radio**, a **model dropdown
+auto-populated from LM Studio**, live per-stage progress, a log panel, a
+**🎯 Clip selection panel** (clip count, swappable alternates, min/max clip
 length), a **caption studio** (template + live preview), and a results gallery
-with thumbnails, scores, reasons, and download buttons.
+with thumbnails, scores, reasons, and download buttons. The two config panels
+start collapsed so **① Find clips** stays above the fold, and the results card
+only appears once there are results.
 
 **Two-step review flow:** click **① Find clips** to analyze and get clip
 candidates with a **raw preview** of each cut (no captions yet) in a two-column
