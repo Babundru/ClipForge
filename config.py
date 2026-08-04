@@ -211,6 +211,19 @@ CHARS_PER_TOKEN = 3
 SCORING_PROMPT_PATH = PROMPTS_DIR / "scoring.md"
 # Prompt used to title/justify candidate moments in gaming mode.
 GAMING_TITLING_PROMPT_PATH = PROMPTS_DIR / "titling_gaming.md"
+# Prompt used for the global re-rank pass (podcast mode).
+RERANK_PROMPT_PATH = PROMPTS_DIR / "rerank.md"
+
+# Long transcripts are scored in separate chunks, so a score from chunk 1 is only
+# calibrated against its own chunk — across the whole video the ranking is close to
+# arbitrary. When enabled, one extra LM Studio call re-scores the merged shortlist
+# head-to-head so top-N reflects the whole video. Costs a single request per run.
+RERANK_ENABLED = os.environ.get("RERANK_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+# Upper bound on candidates sent to that pass (keeps the prompt inside the context).
+RERANK_MAX_CANDIDATES = int(os.environ.get("RERANK_MAX_CANDIDATES", "24"))
+# Transcript excerpt (characters) included per candidate; shrunk automatically when
+# the assembled prompt would not fit the model's context.
+RERANK_EXCERPT_CHARS = int(os.environ.get("RERANK_EXCERPT_CHARS", "320"))
 
 # ---------------------------------------------------------------------------
 # Gaming moment detection (signal-based selection)

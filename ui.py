@@ -8,11 +8,13 @@ pick an Opus-style template, customise font/size/position/colours/animation, and
 see a live preview before rendering.
 
 The review step shows the top-N picks plus runner-up **alternates** (unticked) in
-a two-column card grid: per clip a raw 480p preview, Keep, Start/End, ⏪−5s/+5s⏩
-widen buttons, a live duration line, the model's reason, and the transcript of
-the window. A toolbar gives Keep all / Keep none, score↔timeline sorting and a
-"keeping X of Y · total length" summary. The "🎯 Clip selection" panel controls
-clip count, alternates and min/max clip length before analysis.
+a two-column card grid: per clip a raw 480p preview, an audio-energy strip, an
+editable title, Keep, Start/End, four trim steppers per edge (−5/−1/+1/+5 s, so
+each edge both widens and shortens), a live duration line, a 🎬 captioned-preview
+button, the model's reason, and the transcript of the window. A toolbar gives
+Keep all / Keep none, score↔timeline sorting and a "keeping X of Y · total length"
+summary. The "🎯 Clip selection" panel controls clip count, alternates and min/max
+clip length before analysis.
 """
 from __future__ import annotations
 
@@ -24,12 +26,16 @@ import gradio as gr
 
 import config
 import main
-from utils import Cancelled
+from utils import Cancelled, mmss
+from pipeline import audio as au
 from pipeline import score as sc
 from pipeline import captions as cap
 from pipeline import preview as pv
 
 MAX_SLOTS = 12  # max number of clips shown/editable in the review step
+# Trim steps offered per clip edge. Negative moves the edge earlier, positive
+# later — so on Start they widen/shorten the lead-in and on End the payoff.
+NUDGE_STEPS = (-5.0, -1.0, 1.0, 5.0)
 
 # Set by the Stop button; the pipeline checks it between stages/clips/frames.
 _CANCEL = threading.Event()
@@ -191,6 +197,16 @@ body::before{
   background:transparent !important; border:none !important; box-shadow:none !important; }
 .clip-card video{ border-radius:14px !important; }
 .review-summary p, .review-summary h3{ margin:2px 0 !important; }
+/* per-clip audio energy strip: sits flush under the video, no image chrome */
+.level-strip, .level-strip .image-container, .level-strip img{
+  background:transparent !important; border:none !important; box-shadow:none !important; }
+.level-strip img{ width:100% !important; object-fit:fill !important; opacity:0.9; }
+.level-strip button{ display:none !important; }   /* download/fullscreen overlays */
+/* compact trim rows: 4 small steppers per edge */
+.nudge-row{ gap:4px !important; align-items:center !important; margin:2px 0 !important; }
+.nudge-row button{ padding:4px 2px !important; font-size:12.5px !important; }
+.nudge-label p{ margin:0 !important; font-size:12.5px !important; color:#5c5c66 !important;
+  min-width:42px; text-align:right; }
 
 .gradio-container input[type=checkbox]{ accent-color:#0a84ff; }
 """
@@ -274,10 +290,11 @@ def _pct(stage_map, stage, frac):
 def analyze_fn(url, file_path, mode, content_mode, layout, model,
                top_n, alternates, auto_len, min_len, max_len, force):
     """Phase ①: download → transcribe → select clips (+ raw previews). No export.
-    Outputs: log, status, progress, clips_state, src_state, transcript_state."""
+    Outputs: log, status, progress, clips_state, src_state, transcript_state,
+    loudness_state."""
     source = (url or "").strip() or (file_path or None)
     if not source:
-        yield "Provide a URL or upload a video file.", "idle", 0, [], None, None
+        yield "Provide a URL or upload a video file.", "idle", 0, [], None, None, None
         return
     config.set_compute_mode(mode)
     config.set_content_mode(content_mode)
@@ -321,12 +338,12 @@ def analyze_fn(url, file_path, mode, content_mode, layout, model,
             if len(lines) > 500:  # cap the buffer itself, not just the display
                 del lines[: len(lines) - 500]
             out_log = "\n".join(lines)
-            yield out_log, status, pct, [], None, None
+            yield out_log, status, pct, [], None, None, None
         elif kind == "prog":
             stage, frac = payload
             status = f"{stage} — {int(frac * 100)}%"
             pct = _pct(_ANALYZE_STAGE, stage, frac)
-            yield out_log, status, pct, [], None, None
+            yield out_log, status, pct, [], None, None, None
         elif kind == "done":
             break
 
@@ -334,7 +351,8 @@ def analyze_fn(url, file_path, mode, content_mode, layout, model,
         err = holder["error"]
         stopped = isinstance(err, Cancelled)
         tag = "⏹ Stopped." if stopped else f"❌ FAILED: {err}"
-        yield out_log + "\n\n" + tag, ("stopped" if stopped else "error"), pct, [], None, None
+        yield (out_log + "\n\n" + tag, ("stopped" if stopped else "error"),
+               pct, [], None, None, None)
         return
 
     data = holder.get("data", {}) or {}
@@ -344,16 +362,18 @@ def analyze_fn(url, file_path, mode, content_mode, layout, model,
     alt_txt = f" + {n_alt} alternate(s)" if n_alt else ""
     msg = (f"✅ {n_sel} clip(s){alt_txt} found — review & edit below, then export"
            if clips else "No clips found. Try another video/model or tune the prompt.")
-    yield out_log, msg, 100, clips, data.get("src"), data.get("transcript")
+    yield (out_log, msg, 100, clips, data.get("src"), data.get("transcript"),
+           data.get("loudness"))
 
 
 def export_fn(src, transcript, clips, use_caps, force, *rest):
     """Phase ②: reframe + caption + encode the kept/edited clips.
     Outputs: log, status, progress, gallery, files, results_md."""
     M = MAX_SLOTS
-    keeps, starts, ends = rest[0:M], rest[M:2 * M], rest[2 * M:3 * M]
+    keeps, starts, ends, titles = (rest[0:M], rest[M:2 * M],
+                                   rest[2 * M:3 * M], rest[3 * M:4 * M])
     (template, font, size, vpos, animation, hl_color, text_color,
-     words, upper, bold, outline) = rest[3 * M:3 * M + 11]
+     words, upper, bold, outline) = rest[4 * M:4 * M + 11]
 
     if not src or not clips:
         yield "Run ① Find clips first.", "idle", 0, [], None, ""
@@ -366,6 +386,9 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
                 cc["start"], cc["end"] = float(starts[i]), float(ends[i])
             except (TypeError, ValueError):
                 pass
+            # The user's edited title wins; it lands in metadata.json + results.
+            if titles[i] and str(titles[i]).strip():
+                cc["title"] = str(titles[i]).strip()
             selected.append(cc)
     if not selected:
         yield "No clips kept — tick 'Keep' on at least one clip.", "idle", 0, [], None, ""
@@ -437,13 +460,27 @@ def _clip_preview(src, start, end):
         return None
 
 
-def _fmt_ts(t) -> str:
-    """83.4 → '1:23'."""
+def _captioned_preview(src, transcript, start, end, *caption_values):
+    """Burn the current caption style into this clip's window (9:16, 480p).
+
+    Lets a template be judged on the real footage instead of the synthetic still in
+    the caption studio — the export is the only other way to see it.
+    """
+    if not src:
+        return gr.update(), "Run ① Find clips first."
+    template, rest = caption_values[0], caption_values[1:]
+    style = cap.resolve_style(template, _overrides(*rest))
+    words = (transcript or {}).get("words") or []
+    if not words:
+        return gr.update(), "No transcript words — nothing to caption."
     try:
-        s = max(0, int(round(float(t))))
-    except (TypeError, ValueError):
-        return "0:00"
-    return f"{s // 60}:{s % 60:02d}"
+        out = pv.extract_captioned_clip(
+            src.path, float(start), float(end), src.fingerprint, words, style)
+    except Exception as e:
+        return gr.update(), f"⚠️ Captioned preview failed: {e}"
+    if not out:
+        return gr.update(), "No speech in this window — nothing to caption."
+    return out, f"🎬 Captioned preview ({style.name}) — 9:16, centre-cropped."
 
 
 def _dur_md(start, end) -> str:
@@ -454,14 +491,13 @@ def _dur_md(start, end) -> str:
         return ""
     if d <= 0:
         return "⚠️ **End must be after Start**"
-    return f"⏱ {_fmt_ts(start)} → {_fmt_ts(end)} · **{d:.0f}s**"
+    return f"⏱ {mmss(start)} → {mmss(end)} · **{d:.0f}s**"
 
 
 def _clip_words(transcript, start, end, max_chars: int = 420) -> str:
     """What's said inside [start, end] — helps judge a clip without watching it."""
     words = (transcript or {}).get("words") or []
-    toks = [str(w.get("word", "")) for w in words
-            if float(w.get("end", 0)) > start and float(w.get("start", 0)) < end]
+    toks = [str(w.get("word", "")) for w in cap.words_in_range(words, start, end)]
     text = " ".join(toks).strip()
     if not text:
         return "_(no speech in this window)_"
@@ -470,11 +506,36 @@ def _clip_words(transcript, start, end, max_chars: int = 420) -> str:
     return text
 
 
+def _image_kwargs(**kw) -> dict:
+    """Keep only the gr.Image kwargs this Gradio build accepts.
+
+    The energy strip is decorative, so a component flag that a given Gradio version
+    doesn't know about must not take the whole UI down at build time.
+    """
+    import inspect
+    try:
+        allowed = inspect.signature(gr.Image.__init__).parameters
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return kw
+    return {k: v for k, v in kw.items() if k in allowed}
+
+
+def _strip_image(loudness, src, start, end):
+    """Per-clip audio-energy PNG (where the peak sits → which edge to trim)."""
+    if loudness is None or src is None:
+        return None
+    try:
+        out = pv.PREVIEW_DIR / f"{src.fingerprint}_{float(start):.1f}_{float(end):.1f}_lvl.png"
+        return au.render_strip(loudness, float(start), float(end), str(out))
+    except Exception:
+        return None
+
+
 def _summary_line(n_clips: int, kept: int, total_s: float) -> str:
     if not n_clips:
         return ""
     return (f"### Keeping **{kept} / {n_clips}** clips · "
-            f"total export length ≈ **{_fmt_ts(total_s)}**")
+            f"total export length ≈ **{mmss(total_s)}**")
 
 
 def _summary_from_clips(clips) -> str:
@@ -512,24 +573,33 @@ def _make_reset(idx):
     return _reset
 
 
-def _nudge_start(src, start, end):
-    """Widen the clip 5 s earlier (more lead-in) and re-cut the preview."""
-    try:
-        s = max(0.0, float(start) - 5.0)
-    except (TypeError, ValueError):
-        return gr.update(), gr.update(), gr.update()
-    return round(s, 1), _dur_md(s, end), _clip_preview(src, s, end)
+# Never let a nudge collapse a clip past this (the export needs real footage).
+_MIN_CLIP_LEN = 1.0
 
 
-def _nudge_end(src, start, end):
-    """Widen the clip 5 s later (more payoff) and re-cut the preview."""
-    try:
-        e = float(end) + 5.0
-    except (TypeError, ValueError):
-        return gr.update(), gr.update(), gr.update()
-    if src is not None and getattr(src, "duration", None):
-        e = min(e, float(src.duration))
-    return round(e, 1), _dur_md(start, e), _clip_preview(src, start, e)
+def _make_nudge(edge: str, delta: float):
+    """Move one edge of a clip by ``delta`` seconds and re-cut its preview.
+
+    Negative moves the edge earlier, positive later — so the same four buttons both
+    widen and *shorten*, depending on which edge they sit under. Previously only the
+    widening direction existed and trimming a clip in meant typing exact numbers.
+    The moved edge is clamped to the video and can never cross the other edge.
+    """
+    def fn(src, start, end):
+        try:
+            s, e = float(start), float(end)
+        except (TypeError, ValueError):
+            return gr.update(), gr.update(), gr.update()
+        limit = float(getattr(src, "duration", 0.0) or 0.0)
+        if edge == "start":
+            s = max(0.0, min(s + delta, e - _MIN_CLIP_LEN))
+        else:
+            e = max(e + delta, s + _MIN_CLIP_LEN)
+            if limit:
+                e = min(e, limit)
+        s, e = round(s, 1), round(e, 1)
+        return (s if edge == "start" else e), _dur_md(s, e), _clip_preview(src, s, e)
+    return fn
 
 
 def _set_keeps(value: bool):
@@ -549,10 +619,11 @@ def _make_slot_refresh(i):
     return fn
 
 
-def populate_slots(clips, transcript):
+def populate_slots(clips, transcript, loudness=None, src=None):
     """Fill the fixed review slots from the analyzed clips. Returns updates for
     [review_section, summary] + per-slot
-    [card, header, video, keep, start, end, duration, reason, transcript]."""
+    [card, header, title, video, keep, start, end, duration, reason, transcript,
+    level strip]."""
     clips = clips or []
     out = [gr.update(visible=bool(clips)), _summary_from_clips(clips)]
     for i in range(MAX_SLOTS):
@@ -563,8 +634,8 @@ def populate_slots(clips, transcript):
             tag = "" if c.get("selected", True) else " · 💡 alternate"
             out += [
                 gr.update(visible=True),
-                gr.update(value=f"### #{i + 1} · 🔥 {c.get('score', 0)}{tag}\n"
-                                f"**{c.get('title', '')}**"),
+                gr.update(value=f"### #{i + 1} · 🔥 {c.get('score', 0)}{tag}"),
+                gr.update(value=c.get("title", "")),
                 gr.update(value=c.get("preview")),
                 gr.update(value=keep),
                 gr.update(value=round(s, 1)),
@@ -572,23 +643,27 @@ def populate_slots(clips, transcript):
                 gr.update(value=_dur_md(s, e)),
                 gr.update(value=f"_{c.get('reason', '')}_"),
                 gr.update(value=_clip_words(transcript, s, e)),
+                gr.update(value=_strip_image(loudness, src, s, e)),
             ]
         else:
-            out += [gr.update(visible=False), gr.update(), gr.update(value=None),
-                    gr.update(value=False), gr.update(), gr.update(),
-                    gr.update(value=""), gr.update(), gr.update(value="")]
+            out += [gr.update(visible=False), gr.update(), gr.update(value=""),
+                    gr.update(value=None), gr.update(value=False),
+                    gr.update(), gr.update(), gr.update(value=""),
+                    gr.update(), gr.update(value=""), gr.update(value=None)]
     return out
 
 
-def resort_clips(order, clips, transcript, *rest):
+def resort_clips(order, clips, transcript, loudness, src, *rest):
     """Re-order the review cards by score or timeline position, carrying over the
-    user's current Keep/Start/End edits (videos revert to the analyzed preview —
-    hit ▶ Preview to re-cut an edited one)."""
+    user's current Keep/Title/Start/End edits (videos revert to the analyzed
+    preview — hit ▶ Preview to re-cut an edited one)."""
     M = MAX_SLOTS
-    keeps, starts, ends = rest[0:M], rest[M:2 * M], rest[2 * M:3 * M]
+    keeps, starts, ends, titles = rest[0:M], rest[M:2 * M], rest[2 * M:3 * M], rest[3 * M:4 * M]
     clips = [dict(c) for c in (clips or [])]
     for i, c in enumerate(clips[:M]):
         c["keep"] = bool(keeps[i])
+        if titles[i]:
+            c["title"] = str(titles[i])
         try:
             c["start"], c["end"] = float(starts[i]), float(ends[i])
         except (TypeError, ValueError):
@@ -597,7 +672,7 @@ def resort_clips(order, clips, transcript, *rest):
         clips.sort(key=lambda c: float(c.get("start", 0)))
     else:
         clips.sort(key=lambda c: float(c.get("score", 0)), reverse=True)
-    return [clips] + populate_slots(clips, transcript)
+    return [clips] + populate_slots(clips, transcript, loudness, src)
 
 
 def _results_md(clips: list[dict]) -> str:
@@ -628,6 +703,8 @@ def build_demo() -> "gr.Blocks":
         clips_state = gr.State([])
         src_state = gr.State(None)
         transcript_state = gr.State(None)
+        # Whole-video audio energy, sliced per clip for the review strips.
+        loudness_state = gr.State(None)
         with gr.Row():
             with gr.Column(scale=1, elem_classes=["glass-card"]):
                 url = gr.Textbox(label="Video URL (YouTube, etc.)", placeholder="https://…")
@@ -722,24 +799,45 @@ def build_demo() -> "gr.Blocks":
                         with gr.Column(scale=1, visible=False,
                                        elem_classes=["clip-card"]) as _card:
                             _hdr = gr.Markdown()
+                            _title = gr.Textbox(label="Title", lines=1,
+                                                placeholder="clip title (used in metadata)")
                             _vid = gr.Video(interactive=False, height=240)
+                            _strip = gr.Image(**_image_kwargs(
+                                show_label=False, height=54, interactive=False,
+                                container=False, show_download_button=False,
+                                show_fullscreen_button=False,
+                                elem_classes=["level-strip"]))
                             _dur = gr.Markdown()
                             with gr.Row():
                                 _keep = gr.Checkbox(value=True, label="Keep", scale=1)
                                 _start = gr.Number(label="Start (s)", step=0.5, scale=1)
                                 _end = gr.Number(label="End (s)", step=0.5, scale=1)
+                            # Both edges move both ways: negative = earlier, positive
+                            # = later, so these widen AND trim.
+                            _snudge, _enudge = [], []
+                            with gr.Row(elem_classes=["nudge-row"]):
+                                gr.Markdown("**Start**", elem_classes=["nudge-label"])
+                                for _d in NUDGE_STEPS:
+                                    _snudge.append(gr.Button(f"{_d:+g}s", scale=1,
+                                                             min_width=52))
+                            with gr.Row(elem_classes=["nudge-row"]):
+                                gr.Markdown("**End**", elem_classes=["nudge-label"])
+                                for _d in NUDGE_STEPS:
+                                    _enudge.append(gr.Button(f"{_d:+g}s", scale=1,
+                                                             min_width=52))
                             with gr.Row():
-                                _m5 = gr.Button("⏪ −5s", scale=1)
-                                _prev = gr.Button("▶ Preview", scale=1)
-                                _p5 = gr.Button("+5s ⏩", scale=1)
+                                _prev = gr.Button("▶ Preview", scale=2)
+                                _capprev = gr.Button("🎬 Captions", scale=2)
                                 _reset = gr.Button("↺", scale=0, min_width=44)
                             with gr.Accordion("📝 Transcript", open=False):
                                 _script = gr.Markdown()
                             _reason = gr.Markdown()
                         clip_rows.append({
-                            "card": _card, "hdr": _hdr, "vid": _vid, "dur": _dur,
+                            "card": _card, "hdr": _hdr, "title": _title,
+                            "vid": _vid, "strip": _strip, "dur": _dur,
                             "keep": _keep, "start": _start, "end": _end,
-                            "m5": _m5, "prev": _prev, "p5": _p5, "reset": _reset,
+                            "snudge": _snudge, "enudge": _enudge,
+                            "prev": _prev, "capprev": _capprev, "reset": _reset,
                             "script": _script, "reason": _reason})
             with gr.Row():
                 export_btn = gr.Button("② Export kept clips (reframe + captions)",
@@ -783,45 +881,65 @@ def build_demo() -> "gr.Blocks":
             inputs=auto_len, outputs=[min_len, max_len], queue=False)
 
         # Phase ① Find clips → stream log/progress, then populate review slots.
+        # populate_slots emits 11 updates per slot — keep this list in the same
+        # order or every downstream event lands in the wrong component.
         slot_outputs = [review_section, summary_md]
         for r in clip_rows:
-            slot_outputs += [r["card"], r["hdr"], r["vid"], r["keep"],
-                             r["start"], r["end"], r["dur"], r["reason"], r["script"]]
+            slot_outputs += [r["card"], r["hdr"], r["title"], r["vid"], r["keep"],
+                             r["start"], r["end"], r["dur"], r["reason"],
+                             r["script"], r["strip"]]
         analyze_btn.click(
             analyze_fn,
             inputs=[url, file_in, mode, content_mode, layout, model,
                     top_n, alternates, auto_len, min_len, max_len, force],
-            outputs=[log, status, progress, clips_state, src_state, transcript_state],
-        ).then(populate_slots, inputs=[clips_state, transcript_state],
+            outputs=[log, status, progress, clips_state, src_state, transcript_state,
+                     loudness_state],
+        ).then(populate_slots,
+               inputs=[clips_state, transcript_state, loudness_state, src_state],
                outputs=slot_outputs)
 
         keeps = [r["keep"] for r in clip_rows]
         starts = [r["start"] for r in clip_rows]
         ends = [r["end"] for r in clip_rows]
+        titles = [r["title"] for r in clip_rows]
         summary_inputs = [clips_state] + keeps + starts + ends
 
-        # Per-clip: preview/widen/reset the cut; keep the duration + summary live.
-        # `.input` (not `.change`) on the fields so programmatic refills from
+        # Per-clip: preview/trim/reset the cut; keep duration, strip and summary
+        # live. `.input` (not `.change`) on the fields so programmatic refills from
         # populate_slots don't trigger an event cascade.
         for i, r in enumerate(clip_rows):
-            r["prev"].click(_clip_preview, inputs=[src_state, r["start"], r["end"]],
-                            outputs=r["vid"], queue=False)
-            r["reset"].click(_make_reset(i), inputs=[clips_state],
-                             outputs=[r["start"], r["end"], r["dur"]], queue=False).then(
-                _clip_preview, inputs=[src_state, r["start"], r["end"]],
-                outputs=r["vid"], queue=False).then(
-                selection_summary, inputs=summary_inputs, outputs=summary_md, queue=False)
-            r["m5"].click(_nudge_start, inputs=[src_state, r["start"], r["end"]],
-                          outputs=[r["start"], r["dur"], r["vid"]], queue=False).then(
-                selection_summary, inputs=summary_inputs, outputs=summary_md, queue=False)
-            r["p5"].click(_nudge_end, inputs=[src_state, r["start"], r["end"]],
-                          outputs=[r["end"], r["dur"], r["vid"]], queue=False).then(
-                selection_summary, inputs=summary_inputs, outputs=summary_md, queue=False)
+            bounds = [src_state, r["start"], r["end"]]
+            strip_in = [loudness_state, src_state, r["start"], r["end"]]
+
+            def _wire_after_trim(ev):
+                """Every bound change refreshes the summary and the energy strip."""
+                return ev.then(
+                    selection_summary, inputs=summary_inputs,
+                    outputs=summary_md, queue=False,
+                ).then(_strip_image, inputs=strip_in, outputs=r["strip"], queue=False)
+
+            r["prev"].click(_clip_preview, inputs=bounds, outputs=r["vid"], queue=False)
+            r["capprev"].click(
+                _captioned_preview,
+                inputs=[src_state, transcript_state, r["start"], r["end"]] + caption_controls,
+                outputs=[r["vid"], status])
+            _wire_after_trim(
+                r["reset"].click(_make_reset(i), inputs=[clips_state],
+                                 outputs=[r["start"], r["end"], r["dur"]], queue=False)
+                .then(_clip_preview, inputs=bounds, outputs=r["vid"], queue=False))
+            for _edge, _btns in (("start", r["snudge"]), ("end", r["enudge"])):
+                _target = r["start"] if _edge == "start" else r["end"]
+                for _delta, _btn in zip(NUDGE_STEPS, _btns):
+                    _wire_after_trim(
+                        _btn.click(_make_nudge(_edge, _delta), inputs=bounds,
+                                   outputs=[_target, r["dur"], r["vid"]], queue=False))
             _refresh = _make_slot_refresh(i)
-            r["start"].input(_refresh, inputs=summary_inputs,
-                             outputs=[r["dur"], summary_md], queue=False)
-            r["end"].input(_refresh, inputs=summary_inputs,
-                           outputs=[r["dur"], summary_md], queue=False)
+            _wire_after_trim(
+                r["start"].input(_refresh, inputs=summary_inputs,
+                                 outputs=[r["dur"], summary_md], queue=False))
+            _wire_after_trim(
+                r["end"].input(_refresh, inputs=summary_inputs,
+                               outputs=[r["dur"], summary_md], queue=False))
             r["keep"].input(selection_summary, inputs=summary_inputs,
                             outputs=summary_md, queue=False)
 
@@ -834,14 +952,13 @@ def build_demo() -> "gr.Blocks":
             selection_summary, inputs=summary_inputs, outputs=summary_md, queue=False)
         sort_order.input(
             resort_clips,
-            inputs=[sort_order, clips_state, transcript_state] + keeps + starts + ends,
+            inputs=([sort_order, clips_state, transcript_state, loudness_state, src_state]
+                    + keeps + starts + ends + titles),
             outputs=[clips_state] + slot_outputs, queue=False)
 
         # Phase ② Export kept/edited clips (reframe + captions).
         export_inputs = [src_state, transcript_state, clips_state, captions, force]
-        export_inputs += [r["keep"] for r in clip_rows]
-        export_inputs += [r["start"] for r in clip_rows]
-        export_inputs += [r["end"] for r in clip_rows]
+        export_inputs += keeps + starts + ends + titles
         export_inputs += caption_controls
         export_btn.click(export_fn, inputs=export_inputs,
                          outputs=[log, status, progress, gallery, files, results_md])

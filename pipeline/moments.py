@@ -23,13 +23,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Optional
 
 import config
-from utils import LogFn, null_log, read_json, write_json, Cancelled
+from utils import LogFn, null_log, read_json, write_json, mmss, Cancelled
 
 from . import audio as audio_mod
+from . import captions as captions_mod
 from . import score as score_mod
 
 
@@ -158,31 +160,38 @@ def _phrase_boundaries(words: list[dict], gap_min: float) -> tuple[list[float], 
 
 def _align_start(t_desired: float, phrase_starts: list[float], search: float) -> float:
     """Snap a start time to a phrase start within ``search`` s, biasing earlier
-    (begin the phrase that's already playing → more lead-in, cleaner entry)."""
-    cands = [s for s in phrase_starts if abs(s - t_desired) <= search]
-    if not cands:
+    (begin the phrase that's already playing → more lead-in, cleaner entry).
+
+    ``phrase_starts`` is ascending (built in transcript order), so the window is
+    found by binary search rather than by scanning every boundary in the video.
+    """
+    lo = bisect_left(phrase_starts, t_desired - search)
+    hi = bisect_right(phrase_starts, t_desired + search)
+    if lo >= hi:
         return t_desired
-    before = [s for s in cands if s <= t_desired]
-    return max(before) if before else min(cands)
+    # Last boundary at or before the target, else the earliest one in range.
+    i = bisect_right(phrase_starts, t_desired, lo, hi)
+    return phrase_starts[i - 1] if i > lo else phrase_starts[lo]
 
 
 def _align_end(t_desired: float, phrase_ends: list[float], search: float) -> float:
     """Snap an end time to a phrase end within ``search`` s, biasing later (let
-    the current phrase finish → capture the payoff)."""
-    cands = [e for e in phrase_ends if abs(e - t_desired) <= search]
-    if not cands:
+    the current phrase finish → capture the payoff). ``phrase_ends`` is ascending."""
+    lo = bisect_left(phrase_ends, t_desired - search)
+    hi = bisect_right(phrase_ends, t_desired + search)
+    if lo >= hi:
         return t_desired
-    after = [e for e in cands if e >= t_desired]
-    return min(after) if after else max(cands)
+    # First boundary at or after the target, else the latest one in range.
+    i = bisect_left(phrase_ends, t_desired, lo, hi)
+    return phrase_ends[i] if i < hi else phrase_ends[hi - 1]
 
 
 # ---------------------------------------------------------------------------
 # LLM titling (best-effort; signals still rank)
 # ---------------------------------------------------------------------------
 def _clip_text(words: list[dict], start: float, end: float) -> str:
-    toks = [str(w.get("word", "")) for w in words
-            if float(w.get("end", 0)) > start and float(w.get("start", 0)) < end]
-    return " ".join(toks).strip()
+    local = captions_mod.words_in_range(words, start, end)
+    return " ".join(str(w.get("word", "")) for w in local).strip()
 
 
 def _parse_obj(text: str) -> dict:
@@ -196,11 +205,6 @@ def _parse_obj(text: str) -> dict:
         if isinstance(obj, dict):
             return obj
     return {}
-
-
-def _mmss(seconds: float) -> str:
-    s = int(round(seconds))
-    return f"{s // 60:d}:{s % 60:02d}"
 
 
 def _title_clips(clips, words, model, log: LogFn, cancel_event=None) -> None:
@@ -237,9 +241,9 @@ def _title_clips(clips, words, model, log: LogFn, cancel_event=None) -> None:
                     if obj.get("score") is not None:
                         llm_score = max(0, min(100, int(round(float(obj["score"])))))
                 except Exception as e:
-                    log(f"  titling failed for {_mmss(c['start'])}: {e}")
+                    log(f"  titling failed for {mmss(c['start'])}: {e}")
             if not title:
-                title = f"Big moment at {_mmss(c['start'])}"
+                title = f"Big moment at {mmss(c['start'])}"
             if not reason:
                 reason = "High audio energy / reaction spike."
             c["title"] = title
@@ -310,8 +314,10 @@ def find_moments(
 
     # --- loudness ---
     log("Analyzing audio loudness…")
-    wav = audio_mod.extract_pcm16k(source_path, fingerprint, log)
-    loud = audio_mod.analyze_loudness(wav, log)
+    # Shared with the review UI's per-clip energy strip via the same cached track.
+    loud = audio_mod.load_track(source_path, fingerprint, log, force=force)
+    if loud is None:
+        raise RuntimeError("Could not analyze audio loudness (is ffmpeg available?)")
 
     duration = float(transcript.get("duration") or 0.0) or loud.duration
     if duration <= 0:
@@ -363,8 +369,9 @@ def find_moments(
     if not peak_times:  # nothing crossed the floor: fall back to the global best
         peak_times = [float(grid[int(np.argmax(fused_norm))])]
 
-    word_starts = [w["start"] for w in words]
-    word_ends = [w["end"] for w in words]
+    # Sorted: score.snap_and_clamp binary-searches these.
+    word_starts = sorted(float(w["start"]) for w in words)
+    word_ends = sorted(float(w["end"]) for w in words)
     phrase_starts, phrase_ends = _phrase_boundaries(words, config.MOMENT_GAP_SECONDS)
     pre = config.MOMENT_PRE_SECONDS    # generous lead-in (build-up before the peak)
     post = config.MOMENT_POST_SECONDS  # tail after the peak (the payoff)
@@ -410,7 +417,7 @@ def find_moments(
     else:
         for c in clips:
             if not c.get("title"):
-                c["title"] = f"Big moment at {_mmss(c['start'])}"
+                c["title"] = f"Big moment at {mmss(c['start'])}"
             if not c.get("reason"):
                 c["reason"] = "High audio energy / reaction spike."
 

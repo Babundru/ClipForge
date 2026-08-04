@@ -228,12 +228,25 @@ with thumbnails, scores, reasons, and download buttons.
 **Two-step review flow:** click **① Find clips** to analyze and get clip
 candidates with a **raw preview** of each cut (no captions yet) in a two-column
 card grid — the top picks ticked, runner-up **💡 alternates** unticked. For each
-clip you can play the preview, **widen it** (⏪ −5s / +5s ⏩ or exact *Start*/*End*,
-with a live duration readout), read the **transcript** of the window, **↺ Reset**
-to the model's pick, or untick **Keep** to cut it. A toolbar gives **Keep all /
-Keep none**, **score ↔ timeline sorting**, and a live *"keeping X of Y · total
-length"* summary. Then click **② Export kept clips** to render only the ones you
-kept, with reframing + captions applied. A red **⏹ Stop** cancels either phase.
+clip you can:
+
+- play the raw preview, or hit **🎬 Captions** to burn the current caption style
+  into that clip's window (9:16, as it will be exported) and judge the look on
+  real footage instead of the synthetic still;
+- **retime either edge** with four steppers per edge (**−5s −1s +1s +5s**): on
+  *Start* they extend or shorten the lead-in, on *End* the payoff — so a clip can
+  be trimmed in as easily as widened. Exact *Start*/*End* boxes and a live
+  duration readout are still there, and **↺** resets to the model's pick;
+- read the **audio-energy strip** under the video to see where the loud moment
+  sits (and therefore which edge to trim), and the **transcript** of the window;
+- **edit the title** — it flows through to `metadata.json` and the results table;
+- untick **Keep** to cut the clip.
+
+A toolbar gives **Keep all / Keep none**, **score ↔ timeline sorting**, and a live
+*"keeping X of Y · total length"* summary. Then click **② Export kept clips** to
+render only the ones you kept, with reframing + captions applied — re-exporting
+only re-renders the clips whose bounds or caption style actually changed. A red
+**⏹ Stop** cancels either phase.
 
 ---
 
@@ -256,6 +269,11 @@ variables:
 | `MIN/MAX_CLIP_SECONDS` | `25` / `70`              | Clip length window (podcast)              |
 | `MOMENT_MIN/MAX_SECONDS` | `30` / `90`            | Clip length window (gaming)               |
 | `GPU_TARGET_BITRATE`| `8M`                        | h264_amf target bitrate                   |
+
+Long transcripts are scored in chunks, so scores are only calibrated within a
+chunk. A **global re-rank pass** then re-scores the merged shortlist in a single
+request ([`prompts/rerank.md`](prompts/rerank.md)) so the top-N reflects the whole
+video; set `RERANK_ENABLED=0` to skip it.
 
 The **scoring prompt** lives in [`prompts/scoring.md`](prompts/scoring.md) and can
 be tuned per niche without touching code.
@@ -312,6 +330,7 @@ video, so re-running skips completed work:
 - `cache/<hash>.moments.json` — signal-based moments (gaming)
 - `cache/<hash>.layout.json` — facecam/layout decision (gaming)
 - `cache/<hash>.chat.json` — chat-OCR activity track (optional)
+- `cache/<hash>.loudness.json` — audio-energy envelope (drives the review strips)
 - `cache/clip_previews/` — raw 480p review previews (transient; auto-cleaned on
   export, the next analyze, and desktop-app startup)
 
@@ -346,7 +365,7 @@ clipforge/
 │   ├── reframe.py               face-tracking 9:16 crop
 │   ├── captions.py              ASS templates + animations
 │   └── export.py                encode + metadata + thumbnails
-├── prompts/             scoring.md, titling_gaming.md (editable)
+├── prompts/             scoring.md, rerank.md, titling_gaming.md (editable)
 ├── scripts/             install_whisper_cpp.{sh,ps1}, build_exe.ps1, make_icon.py
 ├── assets/              app icon
 ├── models/  cache/  saved_clips/
@@ -377,7 +396,8 @@ clipforge/
   found, fix PATH or run `python app.py` directly. The native window needs the
   **WebView2 runtime** (preinstalled on Windows 10/11).
 - **MediaPipe install fails** — use Python 3.11.
-- **Scores look weak** — edit `prompts/scoring.md`, raise `LM_CONTEXT_TOKENS`
+- **Scores look weak** — edit `prompts/scoring.md` (and `prompts/rerank.md`),
+  raise `LM_CONTEXT_TOKENS`
   (with the model's context in LM Studio), or use a larger model.
 
 ---

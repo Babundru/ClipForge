@@ -21,6 +21,7 @@ from pipeline import preview as pv
 from pipeline import moments as moments_mod
 from pipeline import layout as layout_mod
 from pipeline import chat as chat_mod
+from pipeline import audio as audio_mod
 
 
 def _checker(cancel_event):
@@ -76,7 +77,8 @@ def analyze(
 ) -> dict:
     """Stages 1–3: download → transcribe → select clips (NO reframe/caption/export).
 
-    Returns ``{"src": SourceVideo, "transcript": dict, "clips": [clip dicts]}``.
+    Returns ``{"src": SourceVideo, "transcript": dict, "clips": [clip dicts],
+    "loudness": LoudnessTrack|None}``.
     Selection is podcast (LLM transcript scoring) or gaming (signal-based moment
     detection) per ``CONTENT_MODE``. The list holds the top-N picks
     (``selected=True``) plus up to ``pool_extra`` runner-up alternates
@@ -163,7 +165,13 @@ def analyze(
         c.setdefault("orig_end", c["end"])
         c.setdefault("selected", True)  # pre-pool caches have no alternates
 
+    loudness = None
     if make_previews and clips:
+        # Audio energy for the review UI's per-clip strip. Cached across runs, and
+        # in gaming mode find_moments already built it — so it's paid once per video.
+        _ck()
+        loudness = audio_mod.load_track(src.path, src.fingerprint, log, force=force)
+
         pv.clear_all_previews()  # transient review artifacts; keep only this run's
         log(f"\nGenerating {len(clips)} raw preview(s)…")
         _p("preview", 0.0)
@@ -194,7 +202,8 @@ def analyze(
                 raise
         _p("preview", 1.0)
 
-    return {"src": src, "transcript": transcript, "clips": clips}
+    return {"src": src, "transcript": transcript, "clips": clips,
+            "loudness": loudness}
 
 
 def export_selected(

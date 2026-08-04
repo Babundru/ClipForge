@@ -16,9 +16,10 @@ from __future__ import annotations
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import config
-from utils import LogFn, null_log, run_command
+from utils import LogFn, null_log, run_command, read_json, write_json
 
 
 # ---------------------------------------------------------------------------
@@ -55,14 +56,26 @@ class LoudnessTrack:
     loudness: list[float]
     duration: float
 
-    def _vals_in(self, start: float, end: float) -> list[float]:
-        return [l for t, l in zip(self.times, self.loudness) if start <= t < end]
+    def values_in(self, start: float, end: float) -> list[float]:
+        """Loudness samples falling inside ``[start, end)``.
+
+        ``times`` is regularly sampled and ascending, so the slice is found by
+        arithmetic rather than by scanning the whole track.
+        """
+        if not self.times or end <= start:
+            return []
+        t0 = self.times[0]
+        hop = self.hop or 0.25
+        lo = max(0, int((start - t0) / hop))
+        hi = min(len(self.times), int((end - t0) / hop) + 2)
+        return [l for t, l in zip(self.times[lo:hi], self.loudness[lo:hi])
+                if start <= t < end]
 
     def window_score(self, start: float, end: float) -> float:
         """Mean normalised loudness over ``[start, end]`` (0..1)."""
         if end <= start or not self.times:
             return 0.0
-        vals = self._vals_in(start, end)
+        vals = self.values_in(start, end)
         if vals:
             return sum(vals) / len(vals)
         # window narrower than the hop: fall back to the nearest sample
@@ -72,7 +85,7 @@ class LoudnessTrack:
 
     def peak_score(self, start: float, end: float) -> float:
         """Loudest moment within ``[start, end]`` (0..1)."""
-        vals = self._vals_in(start, end)
+        vals = self.values_in(start, end)
         return max(vals) if vals else self.window_score(start, end)
 
 
@@ -158,3 +171,92 @@ def analyze_loudness(
     log(f"  loudness: {n_frames} windows over {duration:.0f}s "
         f"({window_sec:.2f}s/{hop_sec:.2f}s win/hop)")
     return LoudnessTrack(hop_sec, times.tolist(), norm.tolist(), duration)
+
+
+# ---------------------------------------------------------------------------
+# Cached track + review-UI strip
+# ---------------------------------------------------------------------------
+def _track_cache_path(fingerprint: str) -> Path:
+    return config.CACHE_DIR / f"{fingerprint}.loudness.json"
+
+
+def load_track(
+    video_path: str,
+    fingerprint: str,
+    log: LogFn = null_log,
+    *,
+    force: bool = False,
+) -> Optional["LoudnessTrack"]:
+    """Loudness envelope for a whole video, cached across runs.
+
+    Unlike the transient 16 kHz WAV this survives ``export_clips`` cleanup, so the
+    review UI can draw a clip's energy without re-extracting audio every session.
+    Returns ``None`` (never raises) when ffmpeg or the audio is unavailable — it
+    only powers a UI nicety.
+    """
+    cache = _track_cache_path(fingerprint)
+    if not force:
+        data = read_json(cache)
+        if isinstance(data, dict) and data.get("loudness") and data.get("times"):
+            return LoudnessTrack(float(data.get("hop") or config.AUDIO_HOP_SEC),
+                                 data["times"], data["loudness"],
+                                 float(data.get("duration") or 0.0))
+    try:
+        wav = extract_pcm16k(video_path, fingerprint, log)
+        track = analyze_loudness(wav, log)
+    except Exception as e:
+        log(f"  loudness unavailable ({e})")
+        return None
+    write_json(cache, {
+        "hop": track.hop,
+        "duration": round(track.duration, 3),
+        # Rounded: this is a display curve, and full float repr triples the file.
+        "times": [round(t, 2) for t in track.times],
+        "loudness": [round(v, 3) for v in track.loudness],
+    })
+    return track
+
+
+def render_strip(
+    track: Optional["LoudnessTrack"],
+    start: float,
+    end: float,
+    out_path: str,
+    *,
+    width: int = 460,
+    height: int = 54,
+) -> Optional[str]:
+    """Draw the audio energy across ``[start, end]`` as a small transparent PNG.
+
+    Shown under each review clip so it's obvious where the peak sits — i.e. which
+    edge to trim. Best-effort: returns None if there's nothing to draw.
+    """
+    if track is None or end <= start:
+        return None
+    vals = track.values_in(start, end)
+    if not vals:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+
+    # Resample the window onto one value per output column.
+    src = np.asarray(vals, dtype="float32")
+    xs = np.linspace(0, len(src) - 1, num=width) if len(src) > 1 else np.zeros(width)
+    cols = np.interp(xs, np.arange(len(src)), src) if len(src) > 1 else np.repeat(src, width)
+    cols = np.clip(cols, 0.0, 1.0)
+
+    img = np.zeros((height, width, 4), dtype="uint8")  # BGRA, transparent
+    bar = np.clip((cols * (height - 6)).astype("int32"), 1, height - 6)
+    peak_x = int(np.argmax(cols))
+    for x in range(width):
+        h = int(bar[x])
+        # Apple-blue bars, brighter at the loudest column.
+        colour = (255, 132, 10, 235) if abs(x - peak_x) <= 1 else (255, 178, 90, 170)
+        img[height - 2 - h: height - 2, x] = colour
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return str(out) if cv2.imwrite(str(out), img) else None

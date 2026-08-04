@@ -97,11 +97,14 @@ def run_command(
     *,
     capture: bool = False,
     check: bool = True,
+    cwd: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     """Run a subprocess, streaming a friendly one-line summary to ``log``.
 
     With ``capture=True`` stdout/stderr are captured and returned; otherwise the
-    child inherits the parent's streams (useful for long ffmpeg runs).
+    child inherits the parent's streams (useful for long ffmpeg runs). ``cwd`` is
+    needed when burning ASS captions: ffmpeg must run from the subtitle's folder so
+    the filter can reference it by bare name (libavfilter path escaping on Windows).
     """
     log(f"$ {' '.join(str(c) for c in cmd)}")
     proc = subprocess.run(
@@ -109,6 +112,7 @@ def run_command(
         capture_output=capture,
         text=True,
         check=False,
+        cwd=cwd,
     )
     if check and proc.returncode != 0:
         detail = ""
@@ -135,6 +139,15 @@ def ffprobe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
         return float(proc.stdout.strip())
     except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
         return 0.0
+
+
+def mmss(seconds: float) -> str:
+    """Seconds -> ``M:SS`` for logs, clip titles and the review UI."""
+    try:
+        s = int(round(max(0.0, float(seconds))))
+    except (TypeError, ValueError):
+        return "0:00"
+    return f"{s // 60:d}:{s % 60:02d}"
 
 
 def format_timestamp(seconds: float, *, comma: bool = False) -> str:

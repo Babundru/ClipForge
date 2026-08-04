@@ -31,16 +31,16 @@ ClipForge/
 │   ├── transcribe.py                dispatch by COMPUTE_MODE + transcript cache
 │   ├── transcribe_faster_whisper.py CPU backend (medium.en, int8)
 │   ├── transcribe_whisper_cpp.py    GPU backend (Vulkan subprocess)
-│   ├── score.py                     LLM transcript scoring (podcast selection)
+│   ├── score.py                     LLM transcript scoring + global re-rank (podcast)
 │   ├── moments.py                   signal-based moment detection (gaming selection)
-│   ├── audio.py                     shared 16 kHz WAV + streamed loudness envelope
+│   ├── audio.py                     16 kHz WAV, streamed loudness envelope, UI strip
 │   ├── chat.py                      optional chat-reaction OCR (gaming, Phase 2)
 │   ├── layout.py                    facecam detection + stacked/gameplay layouts
 │   ├── reframe.py                   MediaPipe face-tracking 9:16 crop
 │   ├── captions.py                  ASS caption templates + animations
-│   ├── preview.py                   raw 480p review previews
+│   ├── preview.py                   raw + captioned 480p review previews
 │   └── export.py                    encode + metadata.json + thumbnails
-├── prompts/          scoring.md, titling_gaming.md (editable, token-substituted)
+├── prompts/          scoring.md, rerank.md, titling_gaming.md (token-substituted)
 ├── scripts/          install_whisper_cpp.{ps1,sh}, build_exe.ps1, make_icon.py
 ├── assets/           app icon (.ico/.png)
 └── .env.example  requirements.txt  README.md  LICENSE
@@ -169,6 +169,13 @@ Clip dict (`score.ClipCandidate.as_dict()` + annotations added by `main.analyze`
   Prompt: `prompts/scoring.md` (uses `<<TOP_N_CLIPS>>`-style tokens). Cached to
   `cache/<fp>.scores.json`, keyed by model + prompt text + length/pool settings.
   Reframe: `reframe.py` face-tracking crop.
+  **Global re-rank** (`rerank_candidates`, `RERANK_ENABLED`, `prompts/rerank.md`):
+  chunks are scored independently, so a score from chunk 1 is only calibrated
+  against chunk 1 — across a long video the ranking is close to arbitrary. After
+  merge/dedupe, one extra request re-scores the whole shortlist head-to-head.
+  Skipped for single-chunk videos. It **never** hard-fails a run: a partial answer
+  (fewer scores than candidates) is rejected outright rather than mixing two
+  scales, and any error keeps the original scores.
 - **gaming** — `moments.find_moments()` (**no LLM scoring**): fuses an **audio
   loudness** envelope (`pipeline/audio.py`, RMS off the shared 16 kHz WAV) with a
   **speech-excitement** signal (exclamations/laughter/swearing/word-rate bursts)
@@ -235,10 +242,20 @@ cards laid out 2-per-row (raw `gr.Video`, Start/End `gr.Number`, Keep checkbox,
 reason). Picks + alternates share the slots (extras capped to `MAX_SLOTS - top_n`
 in `analyze_fn`).
 
-- `populate_slots` returns `[review_section, summary] + 9 updates per slot` —
-  **keep that count in sync with `slot_outputs`** or every event errors.
+- `populate_slots(clips, transcript, loudness, src)` returns
+  `[review_section, summary] + 11 updates per slot` (card, hdr, title, vid, keep,
+  start, end, dur, reason, script, strip) — **keep that count and order in sync
+  with `slot_outputs`** or every event lands in the wrong component.
 - Slot fields use `.input` (not `.change`) so programmatic refills don't cascade.
-- `resort_clips` re-orders by score↔timeline, carrying over Keep/Start/End edits.
+- `resort_clips` re-orders by score↔timeline, carrying over Keep/Title/Start/End
+  edits. Its inputs are `[order, clips, transcript, loudness, src] + keeps +
+  starts + ends + titles`; `export_fn` takes the same four `MAX_SLOTS`-long blocks
+  after its five leading args, then the 11 caption controls.
+- Each card has **four trim steppers per edge** (`NUDGE_STEPS = -5/-1/+1/+5 s`,
+  wired via `_make_nudge(edge, delta)`) so both edges widen *and* shorten; an
+  editable **title** textbox that flows into export/metadata; a **🎬 Captions**
+  button (`preview.extract_captioned_clip`) that burns the live style into that
+  window; and an **audio-energy strip** (`audio.render_strip`) under the video.
 - `selection_summary` recomputes the live "Keeping X / Y · total length" line
   from the slot values; it takes `[clips] + keeps + starts + ends` (each `MAX_SLOTS`
   long) — the slicing (`rest[0:M]`, `rest[M:2M]`, `rest[2M:3M]`) assumes that order.
@@ -258,9 +275,11 @@ Everything is keyed by the video fingerprint (`<fp>`), under `cache/`:
 | `<fp>.moments.json` | `moments.py` | signal weights/bounds signature, `--force` |
 | `<fp>.layout.json` | `layout.py` | `layout_choice`, `DETECTOR_VERSION`, `--force`, `FACECAM_REGION` |
 | `<fp>.chat.json` | `chat.py` | chat-OCR signature, `--force` |
+| `<fp>.loudness.json` | `audio.load_track` | `--force` (survives export cleanup) |
 | `<fp>.16k.wav` | `audio.py` | deleted at end of `export_clips` |
 | `<fp>_clip_*.ass` | `captions.py` | deleted at end of `export_clips` |
-| `cache/clip_previews/*.mp4` | `preview.py` | cleared on export, next analyze, app startup |
+| `cache/clip_previews/*` | `preview.py` | cleared on export, next analyze, app startup |
+| `saved_clips/<id>/.render.json` | `export.py` | per-clip render signature (see below) |
 | `cache/app.log` | `ClipForge.exe` launcher | appended |
 
 `--force` (CLI) / **Ignore cache** (UI) recomputes everything. Existing output
@@ -272,7 +291,7 @@ Copy `.env.example` → `.env`; every knob is documented there and read in
 `LM_STUDIO_URL/MODEL`, `LM_CONTEXT_TOKENS` (**must match the context the model
 was loaded with in LM Studio**, else scoring 400s), `WHISPER_CPP_BIN`,
 `WHISPER_MODEL_PATH`, `TOP_N_CLIPS` (10), `CANDIDATE_POOL_EXTRA` (4),
-`MIN/MAX_CLIP_SECONDS` (25/70), `MOMENT_*` (gaming windows/weights),
+`MIN/MAX_CLIP_SECONDS` (25/70), `RERANK_*`, `MOMENT_*` (gaming windows/weights),
 `FACECAM_*`, `CAPTION_TEMPLATE` + `CAPTION_*` overrides, `CPU_CRF`,
 `GPU_TARGET_BITRATE`, `FFMPEG_BIN`/`FFPROBE_BIN`.
 
@@ -303,7 +322,21 @@ process in mind:
 - `export.encode_from_frames` writes C-contiguous ndarrays **directly** to ffmpeg
   stdin (buffer protocol; skips a ~6 MB/frame `tobytes()` copy), drains stderr in
   a thread so a chatty ffmpeg can't deadlock the pipe, and closes it via
-  `_close_quiet` on all paths.
+  `_close_quiet` on all paths. Frames are produced by a **second thread** feeding a
+  bounded queue (`_FRAME_QUEUE_DEPTH`) so decode/reframe overlaps the encode. The
+  consumer's `finally` **must** set `stop` and drain until the `done` sentinel —
+  that's what guarantees the producer can never block on a full queue — and the
+  producer must `close()` the frame generator so `cap.release()` actually runs.
+- `reframe.plan_crop` seeks **once** then walks forward with `cap.grab()`; a seek
+  per sample re-decodes from the preceding keyframe every time. Detection runs on a
+  ≤`DETECT_MAX_WIDTH` downscale (`_detect_scaled`) — BlazeFace uses a 128 px input
+  anyway. `layout.detect_facecam` deliberately does NOT downscale (it hunts a tiny
+  corner cam and upscales instead).
+- `reframe.iter_crop_boxes` walks the sample track with a cursor; `crop_box_at`
+  rescans it from the start, which is O(frames × samples) over a whole clip.
+- Word/phrase boundary lookups (`score.nearest_sorted`, `moments._align_*`) are
+  **binary searches over sorted lists** — a 3 h VOD has tens of thousands of words
+  and every candidate boundary snaps against them. Callers must keep them sorted.
 - `export.export_clips` shares **one** `FaceCenterDetector` across all clips
   (`plan_crop(..., detector=)`, closed in a `finally`).
 - LM Studio clients are **closed** after use (`score.score`,
@@ -348,6 +381,12 @@ process in mind:
   `analyze`/`score`/`find_moments`/`export_clips`/`encode_from_frames`; they raise
   `utils.Cancelled`.
 - **Gradio 6**: `css`/`head`/`theme`/`js` go on `launch()`, **not** on `Blocks()`.
+- **Export cache is by content, not filename**: `clip_<rank>_<score>.mp4` encodes
+  neither the clip bounds nor the caption style, so an existence check alone
+  silently reuses a stale render after the user trims a clip or switches template
+  (this was a real bug). `export_clips` compares `_render_signature()` against
+  `saved_clips/<id>/.render.json` — extend that signature whenever you add
+  something that changes the rendered pixels.
 
 ## How to verify changes
 - **Bare checkout (no deps installed, e.g. a cloud session)**: `python -m
