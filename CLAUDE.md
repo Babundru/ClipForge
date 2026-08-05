@@ -1,9 +1,9 @@
 # CLAUDE.md — ClipForge
 
 Instructions & context for AI assistants working on this repo. Read this before
-changing anything. (End-user setup lives in `README.md`; this file is the
-assistant's mental model: architecture, invariants, and the gotchas that will
-bite you if ignored.)
+changing anything. (End-user setup lives in `README.md`; a feature-by-feature tour
+and the recent-work log live in `HANDOFF.md`; this file is the assistant's mental
+model: architecture, invariants, and the gotchas that will bite you if ignored.)
 
 ## What this is
 **ClipForge** is a fully-offline "Opus Clips" clone. Input a long video (local
@@ -21,7 +21,7 @@ the Python code is cross-platform, the `.ps1` scripts and `ClipForge.exe` are no
 ```
 ClipForge/
 ├── app.py            Desktop app: Gradio server inside a native pywebview window
-├── ui.py             Gradio interface (857 lines — UI, review grid, caption studio)
+├── ui.py             Gradio interface (UI, review grid, caption studio)
 ├── main.py           CLI + orchestration: analyze() / export_selected() / process()
 ├── config.py         All settings & env loading; runtime-settable modes
 ├── utils.py          Stdlib-only helpers (fingerprint, logging, ffprobe, Cancelled)

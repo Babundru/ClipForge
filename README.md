@@ -16,6 +16,10 @@ long video  ─▶ download ─▶ transcribe ─▶ score (local LLM) ─▶ re
 
 ---
 
+> **Picking this project up?** `HANDOFF.md` is the orientation document — every
+> feature explained, the project structure, what changed recently and why, and an
+> honest account of what has and hasn't been verified.
+
 ## Features
 
 - 📥 Input a **local file** (`mp4/mov/mkv`) or a **YouTube URL** (via `yt-dlp`)
