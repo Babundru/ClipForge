@@ -545,13 +545,17 @@ def rerank_candidates(client, model: str, cands: list[ClipCandidate],
         body = _rerank_prompt_body(subject, words, excerpt_chars)
 
     log(f"Re-ranking {len(subject)} candidate(s) head-to-head (one request)…")
+    # Telling the model exactly how many objects to return is what makes the
+    # all-or-nothing check below survivable: a short answer is discarded entirely.
+    system_prompt = system_prompt.replace("<<N_CANDIDATES>>", str(len(subject)))
     # One object per candidate is small; scale the answer budget with the field.
     max_tokens = min(config.LM_COMPLETION_RESERVE, 64 + 24 * len(subject))
     parsed = _complete_json(
         client, model, system_prompt, body, log,
         repair_instruction=(
-            "That was not valid JSON. Reply with ONLY a JSON array of objects with "
-            "keys i and score, one per candidate. No prose, no code fences."),
+            f"That was not valid JSON. Reply with ONLY a JSON array of exactly "
+            f"{len(subject)} objects with keys i and score — one per candidate, "
+            f"i from 0 to {len(subject) - 1}. No prose, no code fences."),
         max_tokens=max_tokens,
         temperature=min(config.LM_TEMPERATURE, 0.2),  # ranking wants consistency
         cancel_event=cancel_event,

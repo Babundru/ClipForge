@@ -273,12 +273,25 @@ variables:
 | `MOMENT_MIN/MAX_SECONDS` | `30` / `90`            | Clip length window (gaming)               |
 | `GPU_TARGET_BITRATE`| `8M`                        | h264_amf target bitrate                   |
 
-Long transcripts are scored in chunks, so scores are only calibrated within a
-chunk. A **global re-rank pass** then re-scores the merged shortlist in a single
-request ([`prompts/rerank.md`](prompts/rerank.md)) so the top-N reflects the whole
-video; set `RERANK_ENABLED=0` to skip it.
+All three prompts live in `prompts/` and are plain Markdown you can edit; the
+`<<TOKENS>>` in them are filled in at runtime from your `.env`. Editing one
+invalidates the matching cache automatically, so the next run re-scores.
 
-The **scoring prompt** lives in [`prompts/scoring.md`](prompts/scoring.md) and can
+| Prompt | Used for | Tokens filled in |
+|---|---|---|
+| [`scoring.md`](prompts/scoring.md) | picking clips from a transcript chunk (podcast) | `TOP_N_CLIPS`, `MIN_SECONDS`, `MAX_SECONDS` |
+| [`rerank.md`](prompts/rerank.md) | one head-to-head pass over the shortlist | `TOP_N_CLIPS`, `N_CANDIDATES` |
+| [`titling_gaming.md`](prompts/titling_gaming.md) | titling a detected gaming moment | — |
+
+Long transcripts are scored in chunks, so scores are only calibrated within a
+chunk. The **global re-rank pass** then re-scores the merged shortlist in a single
+request so the top-N reflects the whole video; set `RERANK_ENABLED=0` to skip it.
+Keep `scoring.md` reasonably short if you run a small context window — it is sent
+with every chunk, so each extra ~1000 characters costs roughly 17% of the
+transcript per chunk at `LM_CONTEXT_TOKENS=4096` (and nothing at all above ~9000,
+where `CHUNK_TOKENS` is the binding limit).
+
+The **scoring prompt** can
 be tuned per niche without touching code.
 
 ---
