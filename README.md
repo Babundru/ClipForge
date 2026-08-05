@@ -22,8 +22,9 @@ long video  ─▶ download ─▶ transcribe ─▶ score (local LLM) ─▶ re
 - 📝 **Word-level** transcription with on-disk caching keyed by video hash
 - 🧠 **Local LLM scoring** through LM Studio's OpenAI-compatible API, with
   transcript chunking, candidate merge/dedupe, and JSON-repair retries
-- 🎮 **Gaming mode** — finds clips from **audio-loudness spikes + speech
-  excitement** (hype, laughter, reactions) instead of transcript text, and stacks
+- 🎮 **Gaming mode** — finds clips by fusing **speech excitement, how much is
+  being said, and audio-loudness spikes** (weighted so quiet-but-good moments
+  aren't lost to whatever is merely noisy) instead of transcript text, and stacks
   the **facecam over the gameplay** in 9:16 (auto-detected). See *Content modes*.
 - 🎯 **Auto-reframe to 9:16** using MediaPipe face detection with EMA-smoothed
   cropping (no jitter); center-crop fallback when no face is visible
@@ -61,7 +62,7 @@ Set it with `CONTENT_MODE` (`.env`), the **Content type** radio in the UI, or
 | Mode | Clip selection | Reframe |
 |------|----------------|---------|
 | `podcast` | Local **LLM scoring** of the transcript | Face-tracking 9:16 crop |
-| `gaming`  | **Signal-based moment detection** — audio-loudness spikes + speech excitement (laughter, swearing, hype, fast talking) fused into a moment score; LLM only writes the titles | **Facecam-aware layout**: facecam stacked over gameplay, or gameplay-only crop |
+| `gaming`  | **Signal-based moment detection** — speech excitement (laughter, swearing, hype), speech density and audio-loudness spikes fused into a moment score; LLM writes the titles and contributes part of the score | **Facecam-aware layout**: facecam stacked over gameplay, or gameplay-only crop |
 | `auto` *(default)* | Probes the video — a big centered face → podcast, a small corner facecam or pure gameplay → gaming | per the detected layout |
 
 The gaming **layout** is `auto` by default (stacked when a facecam is detected,
@@ -93,7 +94,7 @@ It's **off by default** because it needs OCR:
 3. Set `CHAT_OCR_ENABLED=1` (and `TESSERACT_BIN` if `tesseract` isn't on PATH).
 
 If Tesseract/pytesseract is missing or no chat is found, the signal is skipped
-and gaming mode still runs on loudness + speech. OCR is slow, so chat scanning is
+and gaming mode still runs on speech + loudness. OCR is slow, so chat scanning is
 sampled every `CHAT_SAMPLE_INTERVAL` seconds.
 
 ---

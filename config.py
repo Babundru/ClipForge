@@ -234,12 +234,28 @@ AUDIO_HOP_SEC = float(os.environ.get("AUDIO_HOP_SEC", "0.25"))
 # Hop of the fused moment-score curve (seconds) and how many candidate peaks to
 # keep before length-clamping/dedupe.
 MOMENT_HOP_SEC = float(os.environ.get("MOMENT_HOP_SEC", "1.0"))
-# Relative weights of each fused signal. Chat is only used when CHAT_OCR_ENABLED.
-SIGNAL_WEIGHT_LOUDNESS = float(os.environ.get("SIGNAL_WEIGHT_LOUDNESS", "1.0"))
-SIGNAL_WEIGHT_EXCITEMENT = float(os.environ.get("SIGNAL_WEIGHT_EXCITEMENT", "0.7"))
+# Relative weights of the fused signals. Each is measured as its excursion above
+# its OWN baseline before weighting (pipeline.moments._relative_spike), so these
+# numbers govern real influence and only their ratio matters.
+#   loudness   — audio energy spikes: screams, hype, in-game booms.
+#   excitement — reaction lexicon in the speech: exclamations, laughter, swearing.
+#   speech     — how much is being said: the signal a quiet but engaged
+#                explanation or a good story rides on, rather than volume.
+#   chat       — only used when CHAT_OCR_ENABLED.
+# Loudness is deliberately NOT the largest: on its own it favours whatever is
+# merely noisy and misses moments that matter without being loud.
+SIGNAL_WEIGHT_LOUDNESS = float(os.environ.get("SIGNAL_WEIGHT_LOUDNESS", "0.6"))
+SIGNAL_WEIGHT_EXCITEMENT = float(os.environ.get("SIGNAL_WEIGHT_EXCITEMENT", "1.0"))
+SIGNAL_WEIGHT_SPEECH = float(os.environ.get("SIGNAL_WEIGHT_SPEECH", "0.5"))
 SIGNAL_WEIGHT_CHAT = float(os.environ.get("SIGNAL_WEIGHT_CHAT", "0.8"))
 # Whether to ask the LLM to title/justify each gaming candidate.
 GAMING_TITLES = os.environ.get("GAMING_TITLES", "1").strip().lower() not in ("0", "false", "no")
+# How much of a gaming clip's final score comes from the LLM's read of the
+# transcript vs. the fused signals. The LLM is the only part of gaming selection
+# that understands *content*, so it is the counterweight to picking on noise
+# alone; the signals still lead. Ignored when GAMING_TITLES is off.
+GAMING_LLM_SCORE_WEIGHT = max(0.0, min(1.0, float(
+    os.environ.get("GAMING_LLM_SCORE_WEIGHT", "0.35"))))
 
 # ---- Gaming clip bounds ----------------------------------------------------
 # Gaming clips are deliberately LONGER than podcast clips so the whole build-up

@@ -70,15 +70,6 @@ def _word_excitement(token: str) -> float:
 # ---------------------------------------------------------------------------
 # Signal curves on a shared time grid
 # ---------------------------------------------------------------------------
-def _norm01(arr, pct: float = 95.0):
-    import numpy as np
-    a = np.asarray(arr, dtype="float64")
-    hi = np.percentile(a, pct) if a.size else 0.0
-    if hi < 1e-9:
-        return np.zeros_like(a)
-    return np.clip(a / hi, 0.0, 1.0)
-
-
 def _smooth(arr, win_bins: int):
     import numpy as np
     if win_bins <= 1:
@@ -87,9 +78,45 @@ def _smooth(arr, win_bins: int):
     return np.convolve(np.asarray(arr, dtype="float64"), kernel, mode="same")
 
 
-def _excitement_curve(words: list[dict], grid, hop: float):
-    """Per-grid-bin speech-excitement signal (0..1), blending keyword energy and
-    word-rate bursts, lightly smoothed so a reaction spans a couple of seconds."""
+# Percentile that anchors "a strong excursion" for every signal. Measured on
+# synthetic tracks: at the 95th, 5% of every signal's bins saturate at 1.0, so
+# ordinary chatter ties with real peaks and ~155 background bins per 20 minutes
+# cross the selection floor as spurious candidates. At the 99th that drops to
+# zero while the genuine moments keep their ordering.
+SPIKE_ANCHOR_PCT = 99.0
+
+
+def _relative_spike(arr, hi_pct: float = SPIKE_ANCHOR_PCT):
+    """Express a signal as how far it rises **above its own typical level** (0..1).
+
+    This is what makes the ``SIGNAL_WEIGHT_*`` knobs mean what they say. The raw
+    signals live on wildly different baselines: ``analyze_loudness`` min-max scales
+    dB across the whole video, so ordinary speech already sits mid-scale the entire
+    time, whereas the speech signals sit near zero and only spike. Fusing those raw
+    curves lets loudness dominate at *any* weight — it contributes its large
+    baseline everywhere, drowning quiet moments that are interesting for other
+    reasons. Subtracting each signal's own median first puts them on equal footing:
+    'typical' maps to 0 and a ``hi_pct`` excursion maps to 1, for every signal.
+    """
+    import numpy as np
+    a = np.asarray(arr, dtype="float64")
+    if a.size == 0:
+        return a
+    base = float(np.median(a))
+    span = float(np.percentile(a, hi_pct)) - base
+    if span < 1e-9:
+        return np.zeros_like(a)
+    return np.clip((a - base) / span, 0.0, 1.0)
+
+
+def _speech_curves(words: list[dict], grid, hop: float):
+    """Two per-bin speech signals, lightly smoothed so a beat spans a few seconds.
+
+    Returned separately (rather than pre-blended) so each can be weighted on its
+    own: **excitement** is the reaction lexicon — exclamations, laughter, swearing,
+    SHOUTING — while **density** is simply how much is being said, which is the
+    signal a quiet but engaged explanation shows up on.
+    """
     import numpy as np
     n = len(grid)
     kw = np.zeros(n)
@@ -104,9 +131,7 @@ def _excitement_curve(words: list[dict], grid, hop: float):
             kw[bi] += _word_excitement(str(w.get("word", "")))
             rate[bi] += 1.0
     win = max(1, int(round(2.5 / hop)))  # ~2.5s smoothing
-    kw = _smooth(kw, win)
-    rate = _smooth(rate, win)
-    return 0.7 * _norm01(kw) + 0.3 * _norm01(rate)
+    return _smooth(kw, win), _smooth(rate, win)
 
 
 # ---------------------------------------------------------------------------
@@ -248,8 +273,12 @@ def _title_clips(clips, words, model, log: LogFn, cancel_event=None) -> None:
                 reason = "High audio energy / reaction spike."
             c["title"] = title
             c["reason"] = reason
-            if llm_score is not None:  # gentle nudge; signals stay primary
-                c["score"] = int(round(0.75 * c["score"] + 0.25 * llm_score))
+            if llm_score is not None:
+                # The signals still lead, but the LLM is the only content-aware
+                # part of gaming selection — it is what can tell a moment that is
+                # merely loud from one that is actually worth watching.
+                w = config.GAMING_LLM_SCORE_WEIGHT
+                c["score"] = int(round((1.0 - w) * c["score"] + w * llm_score))
     finally:
         if client is not None:  # release the httpx pool, don't wait for GC
             try:
@@ -267,13 +296,17 @@ def _moments_cache_path(fingerprint: str) -> Path:
 
 def _cache_signature(model: str) -> str:
     raw = "|".join(str(x) for x in (
-        "moments-v3", model, config.CANDIDATE_POOL_EXTRA,
+        # v4: signals are fused as excursions above their own baseline, and the
+        # weight defaults changed — cached v3 moments are not comparable.
+        "moments-v4", model, config.CANDIDATE_POOL_EXTRA,
         config.MOMENT_MIN_SECONDS, config.MOMENT_MAX_SECONDS,
         config.MOMENT_PRE_SECONDS, config.MOMENT_POST_SECONDS, config.MOMENT_GAP_SECONDS,
         config.MOMENT_BOUNDARY_SEARCH, config.TOP_N_CLIPS,
         config.SIGNAL_WEIGHT_LOUDNESS, config.SIGNAL_WEIGHT_EXCITEMENT,
-        config.SIGNAL_WEIGHT_CHAT, config.CHAT_OCR_ENABLED, config.AUDIO_WINDOW_SEC,
+        config.SIGNAL_WEIGHT_SPEECH, config.SIGNAL_WEIGHT_CHAT,
+        config.CHAT_OCR_ENABLED, config.AUDIO_WINDOW_SEC,
         config.AUDIO_HOP_SEC, config.MOMENT_HOP_SEC, config.GAMING_TITLES,
+        config.GAMING_LLM_SCORE_WEIGHT,
     ))
     if config.GAMING_TITLES and config.GAMING_TITLING_PROMPT_PATH.exists():
         raw += config.GAMING_TITLING_PROMPT_PATH.read_text(encoding="utf-8")
@@ -335,8 +368,8 @@ def find_moments(
     else:
         loud_grid = np.zeros_like(grid)
 
-    # --- excitement ---
-    exc_grid = _excitement_curve(words, grid, hop)
+    # --- speech: reaction lexicon + how much is being said ---
+    kw_grid, rate_grid = _speech_curves(words, grid, hop)
 
     # --- chat (optional, Phase 2) ---
     use_chat = bool(chat_track is not None and config.CHAT_OCR_ENABLED
@@ -347,9 +380,27 @@ def find_moments(
         chat_grid = np.zeros_like(grid)
 
     # --- fuse ---
-    fused = (config.SIGNAL_WEIGHT_LOUDNESS * loud_grid
-             + config.SIGNAL_WEIGHT_EXCITEMENT * exc_grid
-             + (config.SIGNAL_WEIGHT_CHAT * chat_grid if use_chat else 0.0))
+    # Every signal is first converted to its excursion above its own baseline
+    # (see _relative_spike), then weighted. Fusing the raw curves instead would let
+    # loudness dominate at any weight, because it carries a large constant baseline
+    # through all ordinary speech — which is exactly how quiet-but-interesting
+    # moments got missed. Dividing by the total weight keeps the fused curve on a
+    # 0..1 scale whatever the weights are set to.
+    terms = [
+        ("loudness", config.SIGNAL_WEIGHT_LOUDNESS, _relative_spike(loud_grid)),
+        ("excitement", config.SIGNAL_WEIGHT_EXCITEMENT, _relative_spike(kw_grid)),
+        ("speech", config.SIGNAL_WEIGHT_SPEECH, _relative_spike(rate_grid)),
+    ]
+    if use_chat:
+        terms.append(("chat", config.SIGNAL_WEIGHT_CHAT, _relative_spike(chat_grid)))
+    active = [(n_, w, c) for n_, w, c in terms if w > 0]
+    if not active:
+        log("All signal weights are zero; no moments found.")
+        write_json(cache, {"signature": sig, "model": model, "clips": []})
+        return []
+    total_w = sum(w for _, w, _ in active)
+    fused = sum(w * c for _, w, c in active) / total_w
+
     peak = float(np.percentile(fused, 99)) if fused.size else 0.0
     if peak < 1e-6:
         log("No usable signal energy; no moments found.")
@@ -357,9 +408,8 @@ def find_moments(
         return []
     fused_norm = np.clip(fused / peak, 0.0, 1.0)
 
-    log(f"Fused signal over {duration:.0f}s "
-        f"(loudness×{config.SIGNAL_WEIGHT_LOUDNESS}, excitement×{config.SIGNAL_WEIGHT_EXCITEMENT}"
-        f"{', chat×%s' % config.SIGNAL_WEIGHT_CHAT if use_chat else ''})")
+    mix = ", ".join(f"{n_}×{w:g} ({w / total_w:.0%})" for n_, w, _ in active)
+    log(f"Fused signal over {duration:.0f}s — {mix}")
 
     # --- pick peaks → expand → snap/clamp → dedupe ---
     floor = max(0.35, float(fused_norm.mean() + 0.5 * fused_norm.std()))

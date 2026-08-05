@@ -179,17 +179,28 @@ Clip dict (`score.ClipCandidate.as_dict()` + annotations added by `main.analyze`
   Skipped for single-chunk videos. It **never** hard-fails a run: a partial answer
   (fewer scores than candidates) is rejected outright rather than mixing two
   scales, and any error keeps the original scores.
-- **gaming** — `moments.find_moments()` (**no LLM scoring**): fuses an **audio
-  loudness** envelope (`pipeline/audio.py`, RMS off the shared 16 kHz WAV) with a
-  **speech-excitement** signal (exclamations/laughter/swearing/word-rate bursts)
-  into a moment-score curve, peak-picks, expands each peak by
+- **gaming** — `moments.find_moments()` (**no LLM scoring**): fuses three signals
+  into a moment-score curve — **audio loudness** (`pipeline/audio.py`, RMS off the
+  shared 16 kHz WAV), **speech excitement** (exclamations/laughter/swearing) and
+  **speech density** (word rate — what a quiet but engaged explanation rides on).
+  Each is first converted by `_relative_spike()` to its excursion **above its own
+  median**, anchored at the `SPIKE_ANCHOR_PCT` (99th) percentile, *then* weighted
+  (`SIGNAL_WEIGHT_*`, divided by their sum). This normalisation is load-bearing:
+  `analyze_loudness` min-max scales dB across the video, so raw loudness sits
+  mid-scale through all ordinary speech and dominates at **any** weight, while the
+  speech signals sit near zero — that is how quiet-but-good moments were lost. The
+  anchor matters too: at the 95th percentile 5% of every signal's bins saturate at
+  1.0 and background chatter ties with real peaks. Then peak-picks, expands each
+  peak by
   `MOMENT_PRE_SECONDS`/`MOMENT_POST_SECONDS` (lead-in > tail), **aligns edges to
   speech lulls** (`_phrase_boundaries`/`_align_start`/`_align_end` — cut on a
   pause, not mid-sentence), clamps to `MOMENT_MIN/MAX_SECONDS` (default 30–90 s;
   gaming clips run long on purpose so the user trims down) via
   `score.snap_and_clamp`, dedupes via `score.merge_candidates`. The LLM is used
-  **only to title** the winners (`prompts/titling_gaming.md`, `GAMING_TITLES`) —
-  gaming works with LM Studio down. Cached to `cache/<fp>.moments.json`.
+  **only to title** the winners (`prompts/titling_gaming.md`, `GAMING_TITLES`) and
+  to contribute `GAMING_LLM_SCORE_WEIGHT` (0.35) of the final score — it is the one
+  content-aware part of gaming selection, so it is the counterweight to picking on
+  noise. Gaming still works with LM Studio down. Cached to `cache/<fp>.moments.json`.
   **Optional 3rd signal**: chat-reaction OCR (`pipeline/chat.py`,
   `CHAT_OCR_ENABLED`) — locates the chat column, OCRs it with pytesseract, scores
   **text churn + hype-keyword density**; built as `chat_track` in `main.analyze`
@@ -295,7 +306,9 @@ Copy `.env.example` → `.env`; every knob is documented there and read in
 `LM_STUDIO_URL/MODEL`, `LM_CONTEXT_TOKENS` (**must match the context the model
 was loaded with in LM Studio**, else scoring 400s), `WHISPER_CPP_BIN`,
 `WHISPER_MODEL_PATH`, `TOP_N_CLIPS` (10), `CANDIDATE_POOL_EXTRA` (4),
-`MIN/MAX_CLIP_SECONDS` (25/70), `RERANK_*`, `MOMENT_*` (gaming windows/weights),
+`MIN/MAX_CLIP_SECONDS` (25/70), `RERANK_*`, `MOMENT_*` (gaming windows),
+`SIGNAL_WEIGHT_*` (loudness 0.6 / excitement 1.0 / speech 0.5 / chat 0.8),
+`GAMING_LLM_SCORE_WEIGHT`,
 `FACECAM_*`, `CAPTION_TEMPLATE` + `CAPTION_*` overrides, `CPU_CRF`,
 `GPU_TARGET_BITRATE`, `FFMPEG_BIN`/`FFPROBE_BIN`.
 
