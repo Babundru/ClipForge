@@ -13,6 +13,7 @@ seen by every stage on its next call.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -120,13 +121,93 @@ def lm_studio_url() -> str:
 
 
 def lm_studio_model() -> str:
-    """Model id LM Studio should use. Empty string means 'let the caller pick'."""
+    """Selected scoring model. Empty string means 'let the caller pick'.
+
+    May be a bare id (``qwen2.5-14b-instruct`` → LM Studio, the historical form)
+    or ``provider:id`` (``openai:gpt-4o-mini``). See ``PROVIDERS``.
+    """
     return os.environ.get("LM_STUDIO_MODEL", "").strip()
 
 
 def set_lm_studio_model(model: str) -> str:
     os.environ["LM_STUDIO_MODEL"] = (model or "").strip()
     return os.environ["LM_STUDIO_MODEL"]
+
+
+# ---------------------------------------------------------------------------
+# Scoring-model providers
+# ---------------------------------------------------------------------------
+# Every provider here speaks the OpenAI chat-completions API, so the scorer only
+# ever changes `base_url` + key. Local ones need no key and keep the transcript on
+# the machine; cloud ones need an API key in the environment and DO send the
+# transcript text to that service — ClipForge stays local-only unless you pick one.
+#
+# `recommended` is a curated hint, not a hard list: the model menu is built from
+# each provider's live /v1/models, and these names are only used to mark and
+# order what is actually available (plus shown as suggestions when a provider has
+# no key yet). Edit freely as models come and go.
+@dataclass(frozen=True)
+class Provider:
+    id: str
+    label: str
+    base_url: str
+    api_key_env: str          # "" for local servers that need no key
+    local: bool
+    recommended: tuple = ()
+
+    @property
+    def api_key(self) -> str:
+        if not self.api_key_env:
+            return LM_STUDIO_API_KEY      # local servers ignore the value
+        return os.environ.get(self.api_key_env, "").strip()
+
+    @property
+    def configured(self) -> bool:
+        """Local servers are always worth probing; cloud needs a key first."""
+        return self.local or bool(self.api_key)
+
+
+PROVIDERS: dict = {p.id: p for p in (
+    Provider("lmstudio", "LM Studio (local)", "", "", True,
+             ("qwen2.5-14b-instruct", "qwen2.5-32b-instruct", "llama-3.1-8b-instruct")),
+    Provider("ollama", "Ollama (local)", "http://localhost:11434/v1", "", True,
+             ("qwen2.5:14b", "llama3.1:8b")),
+    Provider("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", False,
+             ("gpt-4o-mini", "gpt-4o")),
+    Provider("anthropic", "Anthropic", "https://api.anthropic.com/v1",
+             "ANTHROPIC_API_KEY", False, ()),
+    Provider("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", False,
+             ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")),
+    Provider("openrouter", "OpenRouter", "https://openrouter.ai/api/v1",
+             "OPENROUTER_API_KEY", False, ()),
+    Provider("deepseek", "DeepSeek", "https://api.deepseek.com/v1",
+             "DEEPSEEK_API_KEY", False, ("deepseek-chat",)),
+)}
+
+DEFAULT_PROVIDER = "lmstudio"
+
+
+def provider_base_url(pid: str) -> str:
+    """LM Studio's URL stays user-configurable via LM_STUDIO_URL."""
+    if pid == "lmstudio":
+        return lm_studio_url()
+    p = PROVIDERS.get(pid)
+    return p.base_url if p else lm_studio_url()
+
+
+def split_model(spec: str) -> tuple:
+    """``'openai:gpt-4o-mini'`` -> ``('openai', 'gpt-4o-mini')``.
+
+    A bare id means LM Studio, which is what every existing .env and cache key
+    contains. Model ids often contain '/' (OpenRouter) and ':' (Ollama tags), so
+    only split on a leading token that is a known provider.
+    """
+    spec = (spec or "").strip()
+    if ":" in spec:
+        head, rest = spec.split(":", 1)
+        if head in PROVIDERS:
+            return head, rest.strip()
+    return DEFAULT_PROVIDER, spec
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +267,11 @@ def whisper_cpp_bin() -> str:
 # ---------------------------------------------------------------------------
 # Scoring / clip constraints
 # ---------------------------------------------------------------------------
+# How much video either side of a clip the review timeline shows, so you can see
+# whether the sentence carries on past the end or the good part starts earlier.
+# This is the UI's starting value; the review panel has a slider to change it.
+CLIP_CONTEXT_SECONDS = float(os.environ.get("CLIP_CONTEXT_SECONDS", "30"))
+
 TOP_N_CLIPS = int(os.environ.get("TOP_N_CLIPS", "10"))
 # Extra runner-up candidates returned beyond TOP_N_CLIPS. They show up in the
 # review UI as unticked "alternates" the user can swap in for a weak pick.
@@ -211,6 +297,19 @@ CHARS_PER_TOKEN = 3
 SCORING_PROMPT_PATH = PROMPTS_DIR / "scoring.md"
 # Prompt used to title/justify candidate moments in gaming mode.
 GAMING_TITLING_PROMPT_PATH = PROMPTS_DIR / "titling_gaming.md"
+# Prompt used for the global re-rank pass (podcast mode).
+RERANK_PROMPT_PATH = PROMPTS_DIR / "rerank.md"
+
+# Long transcripts are scored in separate chunks, so a score from chunk 1 is only
+# calibrated against its own chunk — across the whole video the ranking is close to
+# arbitrary. When enabled, one extra LM Studio call re-scores the merged shortlist
+# head-to-head so top-N reflects the whole video. Costs a single request per run.
+RERANK_ENABLED = os.environ.get("RERANK_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+# Upper bound on candidates sent to that pass (keeps the prompt inside the context).
+RERANK_MAX_CANDIDATES = int(os.environ.get("RERANK_MAX_CANDIDATES", "24"))
+# Transcript excerpt (characters) included per candidate; shrunk automatically when
+# the assembled prompt would not fit the model's context.
+RERANK_EXCERPT_CHARS = int(os.environ.get("RERANK_EXCERPT_CHARS", "320"))
 
 # ---------------------------------------------------------------------------
 # Gaming moment detection (signal-based selection)
@@ -221,12 +320,28 @@ AUDIO_HOP_SEC = float(os.environ.get("AUDIO_HOP_SEC", "0.25"))
 # Hop of the fused moment-score curve (seconds) and how many candidate peaks to
 # keep before length-clamping/dedupe.
 MOMENT_HOP_SEC = float(os.environ.get("MOMENT_HOP_SEC", "1.0"))
-# Relative weights of each fused signal. Chat is only used when CHAT_OCR_ENABLED.
-SIGNAL_WEIGHT_LOUDNESS = float(os.environ.get("SIGNAL_WEIGHT_LOUDNESS", "1.0"))
-SIGNAL_WEIGHT_EXCITEMENT = float(os.environ.get("SIGNAL_WEIGHT_EXCITEMENT", "0.7"))
+# Relative weights of the fused signals. Each is measured as its excursion above
+# its OWN baseline before weighting (pipeline.moments._relative_spike), so these
+# numbers govern real influence and only their ratio matters.
+#   loudness   — audio energy spikes: screams, hype, in-game booms.
+#   excitement — reaction lexicon in the speech: exclamations, laughter, swearing.
+#   speech     — how much is being said: the signal a quiet but engaged
+#                explanation or a good story rides on, rather than volume.
+#   chat       — only used when CHAT_OCR_ENABLED.
+# Loudness is deliberately NOT the largest: on its own it favours whatever is
+# merely noisy and misses moments that matter without being loud.
+SIGNAL_WEIGHT_LOUDNESS = float(os.environ.get("SIGNAL_WEIGHT_LOUDNESS", "0.6"))
+SIGNAL_WEIGHT_EXCITEMENT = float(os.environ.get("SIGNAL_WEIGHT_EXCITEMENT", "1.0"))
+SIGNAL_WEIGHT_SPEECH = float(os.environ.get("SIGNAL_WEIGHT_SPEECH", "0.5"))
 SIGNAL_WEIGHT_CHAT = float(os.environ.get("SIGNAL_WEIGHT_CHAT", "0.8"))
 # Whether to ask the LLM to title/justify each gaming candidate.
 GAMING_TITLES = os.environ.get("GAMING_TITLES", "1").strip().lower() not in ("0", "false", "no")
+# How much of a gaming clip's final score comes from the LLM's read of the
+# transcript vs. the fused signals. The LLM is the only part of gaming selection
+# that understands *content*, so it is the counterweight to picking on noise
+# alone; the signals still lead. Ignored when GAMING_TITLES is off.
+GAMING_LLM_SCORE_WEIGHT = max(0.0, min(1.0, float(
+    os.environ.get("GAMING_LLM_SCORE_WEIGHT", "0.35"))))
 
 # ---- Gaming clip bounds ----------------------------------------------------
 # Gaming clips are deliberately LONGER than podcast clips so the whole build-up

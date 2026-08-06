@@ -8,18 +8,27 @@ orchestration (metadata.json, thumbnails, filenames) is added on top.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import queue
 import subprocess
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import config
-from utils import LogFn, null_log, write_json, run_command, Cancelled
+from utils import LogFn, null_log, read_json, write_json, run_command, Cancelled
 
 from . import reframe as reframe_mod
 from . import captions as captions_mod
 from . import preview as preview_mod
 from . import layout as layout_mod
+
+# Frames buffered between the decode/reframe producer and the ffmpeg writer. Each
+# is a full TARGET_W x TARGET_H BGR frame (~6 MB at 1080x1920), so keep it small:
+# enough to ride out a slow encode hiccup, not enough to matter for memory.
+_FRAME_QUEUE_DEPTH = 8
 
 
 def _close_quiet(stream) -> None:
@@ -114,23 +123,73 @@ def encode_from_frames(
     )
     drainer.start()
 
+    # Decode/reframe runs in its own thread so it overlaps the ffmpeg write:
+    # otherwise OpenCV decoding and the encoder take turns idling each other.
+    # The queue is bounded, so a slow encoder still throttles the producer.
+    frame_q: "queue.Queue" = queue.Queue(maxsize=_FRAME_QUEUE_DEPTH)
+    stop = threading.Event()
+    done = object()
+    producer_err: list[BaseException] = []
+
+    def _produce():
+        try:
+            for frame in frames:
+                if stop.is_set():
+                    break
+                # Block until there's room, but stay responsive to a stop.
+                while not stop.is_set():
+                    try:
+                        frame_q.put(frame, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as e:  # re-raised on the consumer side
+            producer_err.append(e)
+        finally:
+            # Run the generator's own finally (cap.release()) deterministically
+            # instead of leaving the capture open until GC.
+            closer = getattr(frames, "close", None)
+            if closer is not None:
+                try:
+                    closer()
+                except Exception:
+                    pass
+            frame_q.put(done)
+
+    producer = threading.Thread(target=_produce, daemon=True)
+    producer.start()
+
     frames_written = 0
     cancelled = False
     try:
-        for frame in frames:
+        while True:
+            item = frame_q.get()
+            if item is done:
+                break
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
             # An ndarray exposes the buffer protocol, so a contiguous frame can
             # be written directly — skipping a ~6 MB tobytes() copy per frame.
-            if frame.flags["C_CONTIGUOUS"]:
-                proc.stdin.write(frame)
+            if item.flags["C_CONTIGUOUS"]:
+                proc.stdin.write(item)
             else:
-                proc.stdin.write(frame.tobytes())
+                proc.stdin.write(item.tobytes())
             frames_written += 1
     except BrokenPipeError:
         pass  # ffmpeg died early; the error surfaces from stderr below
     finally:
+        # Drain whatever the producer still holds so it can never block on a full
+        # queue, then let it unwind (releasing the VideoCapture) before we move on.
+        stop.set()
+        while True:
+            try:
+                if frame_q.get(timeout=0.1) is done:
+                    break
+            except queue.Empty:
+                if not producer.is_alive():
+                    break
+        producer.join(timeout=10)
         try:
             proc.stdin.close()
         except OSError:
@@ -142,6 +201,13 @@ def encode_from_frames(
         drainer.join(timeout=5)
         _close_quiet(proc.stderr)
         raise Cancelled("Stopped by user")
+
+    if producer_err:
+        proc.kill()
+        proc.wait()
+        drainer.join(timeout=5)
+        _close_quiet(proc.stderr)
+        raise producer_err[0]
 
     rc = proc.wait()
     drainer.join(timeout=5)
@@ -160,6 +226,38 @@ def encode_from_frames(
 # ---------------------------------------------------------------------------
 # High-level orchestration: reframe + caption + encode each clip, write metadata
 # ---------------------------------------------------------------------------
+def _render_signature(clip: dict, *, use_captions: bool, style, settings: dict,
+                      layout_mode: str) -> str:
+    """Fingerprint everything that changes the rendered pixels of one clip.
+
+    The output filename is ``clip_<rank>_<score>.mp4``, which encodes neither the
+    clip bounds nor the caption style — so an existence check alone would happily
+    reuse a stale render after the user trimmed the clip in the review grid or
+    switched caption template. This signature is what the skip-if-cached test
+    actually compares.
+    """
+    payload = {
+        "start": round(float(clip["start"]), 3),
+        "end": round(float(clip["end"]), 3),
+        "captions": bool(use_captions),
+        "style": asdict(style) if (use_captions and style is not None) else None,
+        "layout": layout_mode,
+        "vcodec": settings.get("vcodec"),
+        "size": [config.TARGET_W, config.TARGET_H],
+    }
+    raw = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _render_index_path(out_dir: Path) -> Path:
+    return out_dir / ".render.json"
+
+
+def _load_render_index(out_dir: Path) -> dict:
+    data = read_json(_render_index_path(out_dir))
+    return data if isinstance(data, dict) else {}
+
+
 def _make_thumbnail(clip_path: Path, thumb_path: Path, log: LogFn) -> bool:
     try:
         run_command(
@@ -208,6 +306,14 @@ def export_clips(
     layout_plan = layout_mod.plan_layout(source.path, decision, log) if use_layout else None
     if use_layout:
         log(f"Reframe: gaming layout '{layout_plan.mode}'")
+    layout_mode = layout_plan.mode if use_layout else "speaker"
+
+    # What each already-rendered file was rendered *from*, so edits aren't lost.
+    render_index = {} if force else _load_render_index(out_dir)
+    new_index: dict = {}
+    # One word index for the whole batch: every clip's captions slice the same
+    # transcript, and a full scan per clip is ~3 ms on a 3 h VOD.
+    word_index = captions_mod.build_word_index(transcript.get("words") or [])
 
     if use_captions:
         log(f"Caption template: {style.name} (animation={style.animation}, "
@@ -229,15 +335,20 @@ def export_clips(
             log(f"[clip {idx}/{total}] {clip.get('title','')!r} "
                 f"score={score} {start:.1f}–{end:.1f}s ({dur:.1f}s)")
 
-            if clip_path.exists() and clip_path.stat().st_size > 0 and not force:
-                log(f"  cached: {clip_path.name} (skipping encode)")
+            sig = _render_signature(clip, use_captions=use_captions, style=style,
+                                    settings=settings, layout_mode=layout_mode)
+            new_index[stem] = sig
+            up_to_date = (clip_path.exists() and clip_path.stat().st_size > 0
+                          and not force and render_index.get(stem) == sig)
+            if up_to_date:
+                log(f"  cached: {clip_path.name} (unchanged bounds + style)")
             else:
                 ass_path = None
                 if use_captions:
                     ass_path = captions_mod.generate_ass(
                         words, clip,
                         str(config.CACHE_DIR / f"{source.fingerprint}_{stem}.ass"),
-                        style, log)
+                        style, log, index=word_index)
                 if use_layout:
                     fps = layout_plan.fps
                     frames = layout_mod.iter_layout_frames(source.path, clip, layout_plan, log)
@@ -255,7 +366,7 @@ def export_clips(
                     settings=settings, log=log, cancel_event=cancel_event,
                 )
 
-            if not thumb_path.exists() or force:
+            if not thumb_path.exists() or force or not up_to_date:
                 _make_thumbnail(clip_path, thumb_path, log)
 
             results.append({
@@ -292,7 +403,18 @@ def export_clips(
     }
     meta_path = out_dir / "metadata.json"
     write_json(meta_path, metadata)
+    write_json(_render_index_path(out_dir), new_index)
     log(f"Saved {len(results)} clip(s) + {meta_path.name} → {out_dir}")
+
+    # Clips from an earlier export that this run didn't produce (the user unticked
+    # them, or renumbering moved them). They're stale relative to metadata.json —
+    # point them out, but don't delete files the user may already have published.
+    current = {r["file"] for r in results}
+    orphans = sorted(p.name for p in out_dir.glob("clip_*.mp4") if p.name not in current)
+    if orphans:
+        log(f"Note: {len(orphans)} clip file(s) from a previous export are still in "
+            f"{out_dir.name} and are NOT in this metadata.json: {', '.join(orphans[:6])}"
+            + (" …" if len(orphans) > 6 else ""))
 
     # Free disk: the raw review previews (incl. the ones the user didn't keep) and
     # the per-clip temp caption files are no longer needed — the kept clips are now

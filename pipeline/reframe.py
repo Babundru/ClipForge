@@ -95,11 +95,44 @@ def interp_center(samples: list[dict], t: float) -> tuple[float, float]:
     return (samples[-1]["cx"], samples[-1]["cy"])
 
 
-def crop_box_at(plan: CropPlan, t: float) -> tuple[int, int, int, int]:
-    cx, cy = interp_center(plan.samples, t)
+def _box_from_center(plan: CropPlan, cx: float, cy: float) -> tuple[int, int, int, int]:
     x = _even(min(max(cx - plan.crop_w / 2, 0), plan.src_w - plan.crop_w))
     y = _even(min(max(cy - plan.crop_h / 2, 0), plan.src_h - plan.crop_h))
     return x, y, plan.crop_w, plan.crop_h
+
+
+def crop_box_at(plan: CropPlan, t: float) -> tuple[int, int, int, int]:
+    cx, cy = interp_center(plan.samples, t)
+    return _box_from_center(plan, cx, cy)
+
+
+def iter_crop_boxes(plan: CropPlan, times) -> Iterator[tuple[int, int, int, int]]:
+    """Crop boxes for an **ascending** sequence of times.
+
+    Equivalent to :func:`crop_box_at` per time, but walks the sample track with a
+    cursor instead of rescanning it from the start for every frame (a 90 s clip is
+    ~2700 frames against ~180 samples).
+    """
+    samples = plan.samples
+    if not samples:
+        yield from (_box_from_center(plan, 0.0, 0.0) for _ in times)
+        return
+    i = 1
+    n = len(samples)
+    for t in times:
+        if t <= samples[0]["t"]:
+            cx, cy = samples[0]["cx"], samples[0]["cy"]
+        elif t >= samples[-1]["t"]:
+            cx, cy = samples[-1]["cx"], samples[-1]["cy"]
+        else:
+            while i < n and samples[i]["t"] < t:
+                i += 1
+            a, b = samples[i - 1], samples[i]
+            span = b["t"] - a["t"]
+            f = 0.0 if span <= 0 else (t - a["t"]) / span
+            cx = a["cx"] + f * (b["cx"] - a["cx"])
+            cy = a["cy"] + f * (b["cy"] - a["cy"])
+        yield _box_from_center(plan, cx, cy)
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +275,33 @@ def _make_detector(log: LogFn = null_log) -> FaceCenterDetector:
     return FaceCenterDetector(log)
 
 
+# BlazeFace runs on a 128px input, so anything past this is detail the detector
+# throws away — while every extra pixel costs a full-frame BGR→RGB conversion and
+# copy per sample. Speaker faces are large, so the downscale is free accuracy-wise.
+# (The gaming facecam probe in layout.py deliberately does NOT use this: it hunts
+# for a tiny corner cam and upscales instead.)
+DETECT_MAX_WIDTH = 640
+
+
+def _detect_scaled(det: FaceCenterDetector, frame, src_w: int, src_h: int):
+    """Detect the dominant face on a downscaled frame; return source-pixel centre.
+
+    Both detector APIs are handed the *small* frame's dimensions, so each returns
+    coordinates in that same small space — one ratio converts back either way.
+    """
+    if src_w <= DETECT_MAX_WIDTH:
+        return det.detect(frame, src_w, src_h)
+    import cv2
+    scale = DETECT_MAX_WIDTH / float(src_w)
+    small_w = DETECT_MAX_WIDTH
+    small_h = max(1, int(round(src_h * scale)))
+    small = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    center = det.detect(small, small_w, small_h)
+    if center is None:
+        return None
+    return (center[0] / scale, center[1] / scale)
+
+
 # ---------------------------------------------------------------------------
 # Planning
 # ---------------------------------------------------------------------------
@@ -272,13 +332,30 @@ def plan_crop(source: str, clip: dict, log: LogFn = null_log,
     det = detector if detector is not None else _make_detector(log)
     raw: list[Optional[tuple[float, float]]] = []
     try:
-        for t in sample_ts:
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000.0)
-            ok, frame = cap.read()
+        # One seek to the clip start, then walk forward: seeking per sample forces
+        # the decoder to restart from the preceding keyframe every time, which for
+        # a 0.5 s sample interval costs far more than simply decoding the frames in
+        # between. grab() advances without the (expensive) colour conversion, so
+        # only the frames we actually detect on are retrieved.
+        step = max(1, int(round(config.FACE_SAMPLE_INTERVAL * fps)))
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(start) * 1000.0)
+        for i in range(len(sample_ts)):
+            if i:  # skip ahead to the next sample
+                skipped = True
+                for _ in range(step):
+                    if not cap.grab():
+                        skipped = False
+                        break
+                if not skipped:
+                    raw.append(None)
+                    continue
+                ok, frame = cap.retrieve()
+            else:
+                ok, frame = cap.read()
             if not ok or frame is None:
                 raw.append(None)
                 continue
-            raw.append(det.detect(frame, src_w, src_h))
+            raw.append(_detect_scaled(det, frame, src_w, src_h))
     finally:
         if own_detector:
             det.close()
@@ -320,13 +397,13 @@ def iter_reframed_frames(
     tw, th = config.TARGET_W, config.TARGET_H
     idx = start_f
     emitted = 0
+    boxes = iter_crop_boxes(plan, (i / fps for i in range(start_f, end_f)))
     try:
         while idx < end_f:
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
-            t = idx / fps
-            x, y, cw, ch = crop_box_at(plan, t)
+            x, y, cw, ch = next(boxes)
             crop = frame[y:y + ch, x:x + cw]
             if crop.shape[0] != ch or crop.shape[1] != cw:
                 # Defensive fallback to a safe center crop.

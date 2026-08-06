@@ -27,13 +27,19 @@ def cache_path(fingerprint: str) -> Path:
 
 
 def transcribe(
-    video_path: str, fingerprint: str, log: LogFn = null_log, *, force: bool = False
+    video_path: str, fingerprint: str, log: LogFn = null_log, *, force: bool = False,
+    progress=None,
 ) -> dict:
+    """Transcribe (or load from cache). ``progress(frac)`` is the fraction of the
+    audio decoded so far — transcription is the longest stage of an analyze run,
+    so both backends report it rather than leaving the UI bar parked."""
     cache = cache_path(fingerprint)
     if not force:
         cached = read_json(cache)
         if isinstance(cached, dict) and cached.get("words"):
             log(f"Transcript cache hit: {cache.name} ({len(cached['words'])} words)")
+            if progress:
+                progress(1.0)
             return cached
 
     if config.is_gpu():
@@ -44,8 +50,10 @@ def transcribe(
         backend = "faster-whisper (CPU)"
 
     log(f"Transcribing with {backend} …")
-    result = backend_fn(video_path, fingerprint, log)
+    result = backend_fn(video_path, fingerprint, log, progress=progress)
     result.setdefault("backend", backend)
+    if progress:
+        progress(1.0)
 
     if not result.get("words"):
         raise RuntimeError("Transcription produced no word-level timestamps.")

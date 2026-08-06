@@ -16,14 +16,19 @@ long video  ─▶ download ─▶ transcribe ─▶ score (local LLM) ─▶ re
 
 ---
 
+> **Picking this project up?** `HANDOFF.md` is the orientation document — every
+> feature explained, the project structure, what changed recently and why, and an
+> honest account of what has and hasn't been verified.
+
 ## Features
 
 - 📥 Input a **local file** (`mp4/mov/mkv`) or a **YouTube URL** (via `yt-dlp`)
 - 📝 **Word-level** transcription with on-disk caching keyed by video hash
 - 🧠 **Local LLM scoring** through LM Studio's OpenAI-compatible API, with
   transcript chunking, candidate merge/dedupe, and JSON-repair retries
-- 🎮 **Gaming mode** — finds clips from **audio-loudness spikes + speech
-  excitement** (hype, laughter, reactions) instead of transcript text, and stacks
+- 🎮 **Gaming mode** — finds clips by fusing **speech excitement, how much is
+  being said, and audio-loudness spikes** (weighted so quiet-but-good moments
+  aren't lost to whatever is merely noisy) instead of transcript text, and stacks
   the **facecam over the gameplay** in 9:16 (auto-detected). See *Content modes*.
 - 🎯 **Auto-reframe to 9:16** using MediaPipe face detection with EMA-smoothed
   cropping (no jitter); center-crop fallback when no face is visible
@@ -36,6 +41,30 @@ long video  ─▶ download ─▶ transcribe ─▶ score (local LLM) ─▶ re
   all sharing the same pipeline and cache
 
 ---
+
+
+## Choosing a scoring model
+
+The **Scoring model** menu lists everything you can pick right now, built by
+querying each configured provider's `/v1/models` rather than from a hardcoded
+list, so it reflects what is actually loadable:
+
+- **🖥 local** — LM Studio and Ollama. No key, nothing leaves the machine.
+- **☁ cloud** — OpenAI, Anthropic, Groq, OpenRouter, DeepSeek. Each appears once
+  you set its API key (`OPENAI_API_KEY` and friends) in `.env`.
+- **⭐** marks the recommended picks, which sort to the top. A provider with no
+  key still shows its suggestions, greyed, so you can see what a key would unlock.
+
+`python main.py --list-models` prints the same catalogue, and `--model` /
+`LM_STUDIO_MODEL` accept the same identifiers: a bare id means LM Studio
+(`qwen2.5-14b-instruct`), anything else is `provider:id`
+(`openai:gpt-4o-mini`, `ollama:qwen2.5:14b`).
+
+> **Cloud models send your transcript.** ClipForge is offline by default and stays
+> that way unless you deliberately choose a ☁ model — the app never auto-selects
+> one, even if no local server is running, and the status line tells you when a
+> pick means transcript text leaves the machine. Video and audio never leave
+> either way; only the transcript text is sent, and only for scoring.
 
 ## Compute modes
 
@@ -61,7 +90,7 @@ Set it with `CONTENT_MODE` (`.env`), the **Content type** radio in the UI, or
 | Mode | Clip selection | Reframe |
 |------|----------------|---------|
 | `podcast` | Local **LLM scoring** of the transcript | Face-tracking 9:16 crop |
-| `gaming`  | **Signal-based moment detection** — audio-loudness spikes + speech excitement (laughter, swearing, hype, fast talking) fused into a moment score; LLM only writes the titles | **Facecam-aware layout**: facecam stacked over gameplay, or gameplay-only crop |
+| `gaming`  | **Signal-based moment detection** — speech excitement (laughter, swearing, hype), speech density and audio-loudness spikes fused into a moment score; LLM writes the titles and contributes part of the score | **Facecam-aware layout**: facecam stacked over gameplay, or gameplay-only crop |
 | `auto` *(default)* | Probes the video — a big centered face → podcast, a small corner facecam or pure gameplay → gaming | per the detected layout |
 
 The gaming **layout** is `auto` by default (stacked when a facecam is detected,
@@ -93,7 +122,7 @@ It's **off by default** because it needs OCR:
 3. Set `CHAT_OCR_ENABLED=1` (and `TESSERACT_BIN` if `tesseract` isn't on PATH).
 
 If Tesseract/pytesseract is missing or no chat is found, the signal is skipped
-and gaming mode still runs on loudness + speech. OCR is slow, so chat scanning is
+and gaming mode still runs on speech + loudness. OCR is slow, so chat scanning is
 sampled every `CHAT_SAMPLE_INTERVAL` seconds.
 
 ---
@@ -120,7 +149,7 @@ ffmpeg -encoders | grep amf
 If you don't see it, GPU encoding won't work — use `COMPUTE_MODE=cpu` or install a
 full ffmpeg build.
 
-### 3. LM Studio (the scoring brain)
+### 3. A scoring model (LM Studio, Ollama, or a cloud provider)
 1. Download and install **LM Studio**: <https://lmstudio.ai>
 2. In the **Search** tab, download an instruction-tuned model. A 7B–14B model
    works well, e.g. `qwen2.5-14b-instruct` or `qwen2.5-7b-instruct`.
@@ -219,21 +248,46 @@ clips you keep are saved; transient previews of un-kept clips are deleted.
 
 ### The interface
 
-The UI offers file-upload **or** URL input, a **CPU/GPU radio**, a **model
-dropdown auto-populated from LM Studio**, live per-stage progress, a log panel,
-a **🎯 Clip selection panel** (clip count, swappable alternates, min/max clip
+A dark "Liquid Glass" interface: translucent cards over a soft colour mesh. It
+offers file-upload **or** URL input, a **CPU/GPU radio**, a **scoring-model menu**
+(⭐ recommended, 🖥 local, ☁ cloud — see below), a **run console** — one panel with
+the current stage, a progress bar, elapsed time, a time estimate and the live
+pipeline log, colour-coded so warnings and errors stand out — a
+**🎯 Clip selection panel** (clip count, swappable alternates, min/max clip
 length), a **caption studio** (template + live preview), and a results gallery
-with thumbnails, scores, reasons, and download buttons.
+with thumbnails, scores, reasons, and download buttons. The two config panels
+start collapsed so **① Find clips** stays above the fold, and the results card
+only appears once there are results.
 
 **Two-step review flow:** click **① Find clips** to analyze and get clip
 candidates with a **raw preview** of each cut (no captions yet) in a two-column
 card grid — the top picks ticked, runner-up **💡 alternates** unticked. For each
-clip you can play the preview, **widen it** (⏪ −5s / +5s ⏩ or exact *Start*/*End*,
-with a live duration readout), read the **transcript** of the window, **↺ Reset**
-to the model's pick, or untick **Keep** to cut it. A toolbar gives **Keep all /
-Keep none**, **score ↔ timeline sorting**, and a live *"keeping X of Y · total
-length"* summary. Then click **② Export kept clips** to render only the ones you
-kept, with reframing + captions applied. A red **⏹ Stop** cancels either phase.
+clip you can:
+
+- read the **context timeline** under the video: it shows the clip inside the
+  surrounding ±30 s (adjustable), with the clip region bright and the padding
+  dimmed, the audio energy across the whole window, and a row showing where
+  speech is — so you can see at a glance whether the sentence carries on past
+  the end, or the good part starts before the beginning. **Click it to move
+  whichever edge is nearer** to that point;
+- play the raw preview, hit **▶ +context** to watch the padded window (lead-in
+  and tail included), or **🎬 Captions** to burn the current caption style into
+  that clip's window (9:16, as it will be exported) and judge the look on real
+  footage instead of the synthetic still;
+- **retime either edge** with four steppers per edge (**−5s −1s +1s +5s**): on
+  *Start* they extend or shorten the lead-in, on *End* the payoff — so a clip can
+  be trimmed in as easily as widened. Exact *Start*/*End* boxes and a live
+  duration readout are still there, and **↺** resets to the model's pick;
+- read the **audio-energy strip** under the video to see where the loud moment
+  sits (and therefore which edge to trim), and the **transcript** of the window;
+- **edit the title** — it flows through to `metadata.json` and the results table;
+- untick **Keep** to cut the clip.
+
+A toolbar gives **Keep all / Keep none**, **score ↔ timeline sorting**, and a live
+*"keeping X of Y · total length"* summary. Then click **② Export kept clips** to
+render only the ones you kept, with reframing + captions applied — re-exporting
+only re-renders the clips whose bounds or caption style actually changed. A red
+**⏹ Stop** cancels either phase.
 
 ---
 
@@ -257,7 +311,25 @@ variables:
 | `MOMENT_MIN/MAX_SECONDS` | `30` / `90`            | Clip length window (gaming)               |
 | `GPU_TARGET_BITRATE`| `8M`                        | h264_amf target bitrate                   |
 
-The **scoring prompt** lives in [`prompts/scoring.md`](prompts/scoring.md) and can
+All three prompts live in `prompts/` and are plain Markdown you can edit; the
+`<<TOKENS>>` in them are filled in at runtime from your `.env`. Editing one
+invalidates the matching cache automatically, so the next run re-scores.
+
+| Prompt | Used for | Tokens filled in |
+|---|---|---|
+| [`scoring.md`](prompts/scoring.md) | picking clips from a transcript chunk (podcast) | `TOP_N_CLIPS`, `MIN_SECONDS`, `MAX_SECONDS` |
+| [`rerank.md`](prompts/rerank.md) | one head-to-head pass over the shortlist | `TOP_N_CLIPS`, `N_CANDIDATES` |
+| [`titling_gaming.md`](prompts/titling_gaming.md) | titling a detected gaming moment | — |
+
+Long transcripts are scored in chunks, so scores are only calibrated within a
+chunk. The **global re-rank pass** then re-scores the merged shortlist in a single
+request so the top-N reflects the whole video; set `RERANK_ENABLED=0` to skip it.
+Keep `scoring.md` reasonably short if you run a small context window — it is sent
+with every chunk, so each extra ~1000 characters costs roughly 17% of the
+transcript per chunk at `LM_CONTEXT_TOKENS=4096` (and nothing at all above ~9000,
+where `CHUNK_TOKENS` is the binding limit).
+
+The **scoring prompt** can
 be tuned per niche without touching code.
 
 ---
@@ -312,6 +384,7 @@ video, so re-running skips completed work:
 - `cache/<hash>.moments.json` — signal-based moments (gaming)
 - `cache/<hash>.layout.json` — facecam/layout decision (gaming)
 - `cache/<hash>.chat.json` — chat-OCR activity track (optional)
+- `cache/<hash>.loudness.json` — audio-energy envelope (drives the review strips)
 - `cache/clip_previews/` — raw 480p review previews (transient; auto-cleaned on
   export, the next analyze, and desktop-app startup)
 
@@ -346,7 +419,7 @@ clipforge/
 │   ├── reframe.py               face-tracking 9:16 crop
 │   ├── captions.py              ASS templates + animations
 │   └── export.py                encode + metadata + thumbnails
-├── prompts/             scoring.md, titling_gaming.md (editable)
+├── prompts/             scoring.md, rerank.md, titling_gaming.md (editable)
 ├── scripts/             install_whisper_cpp.{sh,ps1}, build_exe.ps1, make_icon.py
 ├── assets/              app icon
 ├── models/  cache/  saved_clips/
@@ -377,7 +450,8 @@ clipforge/
   found, fix PATH or run `python app.py` directly. The native window needs the
   **WebView2 runtime** (preinstalled on Windows 10/11).
 - **MediaPipe install fails** — use Python 3.11.
-- **Scores look weak** — edit `prompts/scoring.md`, raise `LM_CONTEXT_TOKENS`
+- **Scores look weak** — edit `prompts/scoring.md` (and `prompts/rerank.md`),
+  raise `LM_CONTEXT_TOKENS`
   (with the model's context in LM Studio), or use a larger model.
 
 ---

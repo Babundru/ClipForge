@@ -22,6 +22,7 @@ filter); timestamps here are clip-local (0 = clip start).
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
@@ -226,9 +227,38 @@ def resolve_style(template: Optional[str] = None, overrides: Optional[dict] = No
 # ===========================================================================
 # Word selection + line grouping
 # ===========================================================================
-def words_in_range(words: list[dict], start: float, end: float) -> list[dict]:
+def build_word_index(words: list[dict]) -> list[float]:
+    """Sorted word start times, for :func:`words_in_range` to binary-search.
+
+    Build this **once** and pass it in when slicing the same transcript many
+    times — captioning every clip, building every re-rank excerpt, refilling every
+    review slot. Without it each slice walks the whole transcript, which on a 3 h
+    VOD (~30k words) is ~3 ms a call and turns into tens of ms per UI refresh.
+    """
+    return [float(w["start"]) for w in words]
+
+
+def words_in_range(words: list[dict], start: float, end: float,
+                   index: Optional[list[float]] = None) -> list[dict]:
+    """Words overlapping ``[start, end]``, re-timed relative to ``start``.
+
+    With ``index`` (see :func:`build_word_index`) the window is found by binary
+    search; without one this falls back to a full scan, which is fine for a
+    one-off call.
+    """
+    if index is None:
+        candidates = enumerate(words)
+    else:
+        # First word that *starts* at/after the window, then walk back over any
+        # that began earlier but are still sounding at `start`.
+        lo = bisect_left(index, start)
+        while lo > 0 and float(words[lo - 1]["end"]) > start:
+            lo -= 1
+        hi = bisect_left(index, end, lo)
+        candidates = ((i, words[i]) for i in range(lo, hi))
+
     out: list[dict] = []
-    for w in words:
+    for _i, w in candidates:
         ws, we = float(w["start"]), float(w["end"])
         if we <= start or ws >= end:
             continue
@@ -399,11 +429,15 @@ def generate_ass(
     out_path: str,
     style: Optional[CaptionStyle] = None,
     log: LogFn = null_log,
+    index: Optional[list[float]] = None,
 ) -> Optional[str]:
-    """Write an ASS file for ``clip`` using ``style``; return its path or None."""
+    """Write an ASS file for ``clip`` using ``style``; return its path or None.
+
+    ``index`` is a prebuilt word index (see :func:`build_word_index`); pass one
+    when captioning many clips from the same transcript."""
     style = style or resolve_style()
     start, end = float(clip["start"]), float(clip["end"])
-    local = words_in_range(transcript_words, start, end)
+    local = words_in_range(transcript_words, start, end, index)
     if not local:
         log("  no words in clip range; skipping captions")
         return None
@@ -453,5 +487,10 @@ def render_preview(style: CaptionStyle, out_path: str, log: LogFn = null_log) ->
                        capture_output=True, text=True)
     except subprocess.CalledProcessError as e:
         log(f"  preview failed: {e.stderr[-400:] if e.stderr else e}")
+        return None
+    except OSError as e:
+        # ffmpeg missing from PATH raises here, not CalledProcessError — without
+        # this the UI surfaces a raw traceback instead of just skipping the preview.
+        log(f"  preview failed: cannot run {config.FFMPEG_BIN} ({e})")
         return None
     return out_path if Path(out_path).exists() else None

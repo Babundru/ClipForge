@@ -21,6 +21,7 @@ from pipeline import preview as pv
 from pipeline import moments as moments_mod
 from pipeline import layout as layout_mod
 from pipeline import chat as chat_mod
+from pipeline import audio as audio_mod
 
 
 def _checker(cancel_event):
@@ -30,7 +31,8 @@ def _checker(cancel_event):
     return _ck
 
 
-def _resolve_selection(src, transcript: dict, log: LogFn, force: bool = False) -> str:
+def _resolve_selection(src, transcript: dict, log: LogFn, force: bool = False,
+                       progress=None) -> str:
     """Decide podcast vs gaming and record the reframe layout for export.
 
     ``CONTENT_MODE`` may be ``podcast`` / ``gaming`` (explicit) or ``auto``. In
@@ -45,12 +47,12 @@ def _resolve_selection(src, transcript: dict, log: LogFn, force: bool = False) -
         return "podcast"
     if cm == "gaming":
         layout_mod.decide_layout(src.path, src.fingerprint, config.get_layout(),
-                                 duration, log, force=force)
+                                 duration, log, force=force, progress=progress)
         return "gaming"
     # auto: the facecam probe also tells us the content type.
     log("Detecting content type (facecam probe)…")
     decision = layout_mod.decide_layout(src.path, src.fingerprint, config.get_layout(),
-                                        duration, log, force=force)
+                                        duration, log, force=force, progress=progress)
     selection = "podcast" if decision.get("layout_mode") == "speaker" else "gaming"
     log(f"Auto content type → {selection}")
     return selection
@@ -76,7 +78,8 @@ def analyze(
 ) -> dict:
     """Stages 1–3: download → transcribe → select clips (NO reframe/caption/export).
 
-    Returns ``{"src": SourceVideo, "transcript": dict, "clips": [clip dicts]}``.
+    Returns ``{"src": SourceVideo, "transcript": dict, "clips": [clip dicts],
+    "loudness": LoudnessTrack|None}``.
     Selection is podcast (LLM transcript scoring) or gaming (signal-based moment
     detection) per ``CONTENT_MODE``. The list holds the top-N picks
     (``selected=True``) plus up to ``pool_extra`` runner-up alternates
@@ -118,15 +121,19 @@ def analyze(
     _ck()
     log("\n=== 1/3 Download ===")
     _p("download", 0.0)
-    src = dl.download(source, log, force=force)
+    src = dl.download(source, log, force=force,
+                      progress=lambda f: _p("download", f))
 
     _ck()
     log("\n=== 2/3 Transcribe ===")
     _p("transcribe", 0.0)
-    transcript = tr.transcribe(src.path, src.fingerprint, log, force=force)
+    transcript = tr.transcribe(src.path, src.fingerprint, log, force=force,
+                               progress=lambda f: _p("transcribe", f))
 
     _ck()
-    selection = _resolve_selection(src, transcript, log, force=force)
+    _p("layout", 0.0)
+    selection = _resolve_selection(src, transcript, log, force=force,
+                                   progress=lambda f: _p("layout", f))
 
     _ck()
     if selection == "gaming":
@@ -156,14 +163,21 @@ def analyze(
         if models is None:
             models = sc.ensure_server(log)
         clips = sc.score(transcript, src.fingerprint, log, force=force,
-                         models=models, cancel_event=cancel_event)
+                         models=models, cancel_event=cancel_event,
+                         progress=lambda f: _p("score", f))
 
     for c in clips:
         c.setdefault("orig_start", c["start"])
         c.setdefault("orig_end", c["end"])
         c.setdefault("selected", True)  # pre-pool caches have no alternates
 
+    loudness = None
     if make_previews and clips:
+        # Audio energy for the review UI's per-clip strip. Cached across runs, and
+        # in gaming mode find_moments already built it — so it's paid once per video.
+        _ck()
+        loudness = audio_mod.load_track(src.path, src.fingerprint, log, force=force)
+
         pv.clear_all_previews()  # transient review artifacts; keep only this run's
         log(f"\nGenerating {len(clips)} raw preview(s)…")
         _p("preview", 0.0)
@@ -194,7 +208,8 @@ def analyze(
                 raise
         _p("preview", 1.0)
 
-    return {"src": src, "transcript": transcript, "clips": clips}
+    return {"src": src, "transcript": transcript, "clips": clips,
+            "loudness": loudness}
 
 
 def export_selected(
@@ -286,7 +301,9 @@ def main(argv=None) -> int:
                    help="selection strategy: podcast (LLM) or gaming (signals); auto-detects")
     p.add_argument("--layout", choices=["auto", "stacked", "gameplay", "speaker"],
                    help="gaming reframe layout (auto = stacked if a facecam is found)")
-    p.add_argument("--model", help="LM Studio model id (default: from .env or first available)")
+    p.add_argument("--model", help="scoring model: a bare id for LM Studio, or "
+                                   "provider:id (e.g. openai:gpt-4o-mini). "
+                                   "See --list-models")
     p.add_argument("--top-n", type=int, dest="top_n", help="number of clips to produce")
     p.add_argument("--min-seconds", type=float, dest="min_seconds",
                    help="minimum clip length (overrides both podcast and gaming windows)")
@@ -294,7 +311,8 @@ def main(argv=None) -> int:
                    help="maximum clip length (overrides both podcast and gaming windows)")
     p.add_argument("--no-captions", action="store_true", help="skip burned-in captions")
     p.add_argument("--force", action="store_true", help="ignore caches and recompute")
-    p.add_argument("--list-models", action="store_true", help="list LM Studio models and exit")
+    p.add_argument("--list-models", action="store_true",
+                   help="list every selectable scoring model and exit")
 
     cap_grp = p.add_argument_group("captions")
     cap_grp.add_argument("--caption-template", choices=cap.template_names(),
@@ -335,14 +353,27 @@ def main(argv=None) -> int:
         config.set_lm_studio_model(args.model)
 
     if args.list_models:
-        try:
-            models = sc.list_models()
-        except Exception as e:
-            console_log(str(e))
+        entries = sc.available_models(log=console_log)
+        if not entries:
+            console_log("No scoring models found. Is LM Studio running?")
             return 1
-        print("Available LM Studio models:")
-        for m in models:
-            print(f"  - {m}")
+        print("Scoring models (⭐ recommended, 🖥 local, ☁ cloud):")
+        shown = None
+        for e in entries:
+            if e["provider"] != shown:
+                shown = e["provider"]
+                print(f"\n  {shown}")
+            mark = "⭐" if e["recommended"] else "  "
+            where = "🖥" if e["local"] else "☁"
+            if e["available"]:
+                note = ""
+            else:
+                pid = e["value"].split(":", 1)[0]
+                pv_ = config.PROVIDERS[pid]
+                note = ("   (server not running)" if pv_.local
+                        else f"   (set {pv_.api_key_env})")
+            print(f"    {mark} {where} {e['value']}{note}")
+        print("\nPass one with --model, e.g. --model openai:gpt-4o-mini")
         return 0
 
     if not args.source:
