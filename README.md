@@ -238,9 +238,16 @@ candidates with a **raw preview** of each cut (no captions yet) in a two-column
 card grid — the top picks ticked, runner-up **💡 alternates** unticked. For each
 clip you can:
 
-- play the raw preview, or hit **🎬 Captions** to burn the current caption style
-  into that clip's window (9:16, as it will be exported) and judge the look on
-  real footage instead of the synthetic still;
+- read the **context timeline** under the video: it shows the clip inside the
+  surrounding ±30 s (adjustable), with the clip region bright and the padding
+  dimmed, the audio energy across the whole window, and a row showing where
+  speech is — so you can see at a glance whether the sentence carries on past
+  the end, or the good part starts before the beginning. **Click it to move
+  whichever edge is nearer** to that point;
+- play the raw preview, hit **▶ +context** to watch the padded window (lead-in
+  and tail included), or **🎬 Captions** to burn the current caption style into
+  that clip's window (9:16, as it will be exported) and judge the look on real
+  footage instead of the synthetic still;
 - **retime either edge** with four steppers per edge (**−5s −1s +1s +5s**): on
   *Start* they extend or shorten the lead-in, on *End* the payoff — so a clip can
   be trimmed in as easily as widened. Exact *Start*/*End* boxes and a live

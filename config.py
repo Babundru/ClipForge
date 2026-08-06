@@ -186,6 +186,11 @@ def whisper_cpp_bin() -> str:
 # ---------------------------------------------------------------------------
 # Scoring / clip constraints
 # ---------------------------------------------------------------------------
+# How much video either side of a clip the review timeline shows, so you can see
+# whether the sentence carries on past the end or the good part starts earlier.
+# This is the UI's starting value; the review panel has a slider to change it.
+CLIP_CONTEXT_SECONDS = float(os.environ.get("CLIP_CONTEXT_SECONDS", "30"))
+
 TOP_N_CLIPS = int(os.environ.get("TOP_N_CLIPS", "10"))
 # Extra runner-up candidates returned beyond TOP_N_CLIPS. They show up in the
 # review UI as unticked "alternates" the user can swap in for a weak pick.

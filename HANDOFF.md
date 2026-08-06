@@ -223,7 +223,11 @@ captions only to what survived.
 **The review grid** — up to `MAX_SLOTS` (12) cards, two per row. Each card has:
 - a raw 480p preview, and a **🎬 Captions** button that burns the current caption
   style into that clip's window at 9:16 so the look can be judged on real footage
-- an **audio-energy strip** showing where the peak sits — i.e. which edge to trim
+- a **context timeline** showing the clip inside the surrounding ±30 s
+  (adjustable): audio energy across the window, the clip bright and the padding
+  dimmed, and a speech row — so you can see whether the sentence carries on past
+  the end. **Click it to move whichever edge is nearer**, and **▶ +context**
+  plays the padded window so you can hear the lead-in before committing
 - an **editable title** that flows through to `metadata.json` and the results table
 - Keep checkbox, exact Start/End boxes, live duration readout
 - **four trim steppers per edge** (`−5s −1s +1s +5s`) — on *Start* they extend or

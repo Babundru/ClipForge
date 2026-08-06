@@ -8,10 +8,11 @@ pick an Opus-style template, customise font/size/position/colours/animation, and
 see a live preview before rendering.
 
 The review step shows the top-N picks plus runner-up **alternates** (unticked) in
-a two-column card grid: per clip a raw 480p preview, an audio-energy strip, an
+a two-column card grid: per clip a raw 480p preview, a **context timeline** showing
+the clip inside the surrounding ±N seconds (click it to retime the nearer edge), an
 editable title, Keep, Start/End, four trim steppers per edge (−5/−1/+1/+5 s, so
-each edge both widens and shortens), a live duration line, a 🎬 captioned-preview
-button, the model's reason, and the transcript of the window. A toolbar gives
+each edge both widens and shortens), a live duration line, ▶ +ctx and 🎬 caption
+previews, the model's reason, and the transcript of the window. A toolbar gives
 Keep all / Keep none, score↔timeline sorting and a "keeping X of Y · total length"
 summary. The "🎯 Clip selection" panel controls clip count, alternates and min/max
 clip length before analysis.
@@ -260,12 +261,25 @@ footer, .gradio-container footer{ display:none !important; }
   background:transparent !important; border:none !important; box-shadow:none !important; }
 .clip-card video{ border-radius:12px !important; background:#05070c !important; }
 .review-summary p, .review-summary h3{ margin:2px 0 !important; }
-/* per-clip audio energy strip: sits flush under the video, no component chrome */
+/* per-clip context timeline: flush under the video, no component chrome, and
+   clickable (the cursor has to say so — clicking retimes the nearest edge). */
 .level-strip{ background:transparent !important; border:none !important;
-  box-shadow:none !important; margin:2px 0 0 !important; padding:0 !important;
+  box-shadow:none !important; margin:4px 0 2px !important; padding:0 !important;
   min-height:0 !important; line-height:0; }
-.level-strip img.cf-strip{ display:block; width:100%; height:34px;
-  object-fit:fill; opacity:0.92; border-radius:6px; }
+.level-strip img{ display:block; width:100% !important; height:auto !important;
+  max-height:78px; object-fit:fill !important; border-radius:8px;
+  cursor:crosshair; }
+/* Hide only Gradio's image toolbar (download / fullscreen) — NOT every button:
+   the image itself is wrapped in one, so `.level-strip button {display:none}`
+   hides the timeline entirely. */
+.level-strip .icon-buttons, .level-strip .top-panel, .level-strip .download-link{
+  display:none !important; }
+.level-strip button{ display:block !important; width:100% !important;
+  padding:0 !important; margin:0 !important; background:transparent !important;
+  border:none !important; box-shadow:none !important; cursor:crosshair; }
+.level-strip .image-container, .level-strip .image-frame{
+  background:transparent !important; border:none !important;
+  min-height:0 !important; padding:0 !important; }
 /* compact trim rows: 4 small steppers per edge */
 .nudge-row{ gap:4px !important; align-items:center !important; margin:2px 0 !important; }
 .nudge-row button{ padding:4px 2px !important; font-size:12.5px !important; }
@@ -578,23 +592,42 @@ def _clip_words(transcript, start, end, max_chars: int = 420) -> str:
     return text
 
 
-def _strip_html(loudness, start, end):
-    """Per-clip audio-energy graphic (where the peak sits → which edge to trim).
+def _timeline_image(loudness, transcript, src, start, end, pad):
+    """The clip drawn inside its surrounding context — see audio.render_timeline.
 
-    Inlined as a data URI in a gr.HTML rather than written out and served as a
-    gr.Image: it's ~2 KB of decoration, so a file on disk would cost a cache entry,
-    a cleanup rule and a round trip for nothing.
+    Handed to a ``gr.Image`` as an ndarray so the component can report clicks
+    (`.select`) for retiming, and so Gradio serialises it itself rather than
+    serving a file out of ``cache/`` (which needs `allowed_paths` and silently
+    renders nothing when it isn't set).
     """
-    if loudness is None:
-        return ""
     try:
-        uri = au.render_strip(loudness, float(start), float(end))
+        return au.render_timeline(
+            loudness, float(start), float(end),
+            pad=float(pad or 0.0),
+            duration=float(getattr(src, "duration", 0.0) or 0.0),
+            words=(transcript or {}).get("words") or None,
+        )
     except Exception:
-        return ""
-    if not uri:
-        return ""
-    return (f'<img class="cf-strip" src="{uri}" alt="audio energy for this clip" '
-            f'title="Audio energy across the clip — the bright bar is the peak">')
+        return None      # a decoration: never take the review grid down with it
+
+
+def _redraw_timelines(clips, transcript, loudness, src, pad, *rest):
+    """Re-render every populated slot's timeline after the context window changes.
+
+    Reads the *live* Start/End boxes rather than `clips`, so timelines redrawn at a
+    new zoom still reflect edits the user has made since the analysis.
+    """
+    M = MAX_SLOTS
+    starts, ends = rest[0:M], rest[M:2 * M]
+    n = min(len(clips or []), M)
+    out = []
+    for i in range(M):
+        if i < n:
+            out.append(_timeline_image(loudness, transcript, src,
+                                       starts[i], ends[i], pad))
+        else:
+            out.append(None)
+    return out
 
 
 def _summary_line(n_clips: int, kept: int, total_s: float) -> str:
@@ -643,29 +676,81 @@ def _make_reset(idx):
 _MIN_CLIP_LEN = 1.0
 
 
+def _apply_edge(edge: str, value: float, s: float, e: float, src) -> tuple:
+    """Move one edge to ``value``, clamped to the video and to the other edge.
+
+    Shared by the ±s steppers and by clicking the timeline, so the two can't drift
+    apart on what a legal clip is: never before 0, never past the video's end,
+    never within `_MIN_CLIP_LEN` of the opposite edge.
+    """
+    limit = float(getattr(src, "duration", 0.0) or 0.0)
+    if edge == "start":
+        s = max(0.0, min(float(value), e - _MIN_CLIP_LEN))
+    else:
+        e = max(float(value), s + _MIN_CLIP_LEN)
+        if limit:
+            e = min(e, limit)
+    return round(s, 1), round(e, 1)
+
+
 def _make_nudge(edge: str, delta: float):
     """Move one edge of a clip by ``delta`` seconds and re-cut its preview.
 
     Negative moves the edge earlier, positive later — so the same four buttons both
     widen and *shorten*, depending on which edge they sit under. Previously only the
     widening direction existed and trimming a clip in meant typing exact numbers.
-    The moved edge is clamped to the video and can never cross the other edge.
     """
     def fn(src, start, end):
         try:
             s, e = float(start), float(end)
         except (TypeError, ValueError):
             return gr.update(), gr.update(), gr.update()
-        limit = float(getattr(src, "duration", 0.0) or 0.0)
-        if edge == "start":
-            s = max(0.0, min(s + delta, e - _MIN_CLIP_LEN))
-        else:
-            e = max(e + delta, s + _MIN_CLIP_LEN)
-            if limit:
-                e = min(e, limit)
-        s, e = round(s, 1), round(e, 1)
+        s, e = _apply_edge(edge, (s if edge == "start" else e) + delta, s, e, src)
         return (s if edge == "start" else e), _dur_md(s, e), _clip_preview(src, s, e)
     return fn
+
+
+def _timeline_click(evt: "gr.SelectData", src, loudness, transcript, pad, start, end):
+    """Click the timeline to retime whichever clip edge is nearer to that point.
+
+    A single click can't say *which* edge you meant, so it moves the closer one —
+    which is what you want in practice: you click near the front to change where the
+    clip opens, near the back to change where it ends. No mode to remember.
+
+    ``evt.index`` is (x, y) in the image's own pixels, and the x → time mapping is
+    the exact inverse of the one the renderer drew with (audio.timeline_time_at),
+    so the click lands where it looks like it should.
+    """
+    try:
+        s, e = float(start), float(end)
+        x = int(evt.index[0])
+    except (TypeError, ValueError, IndexError):
+        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+
+    duration = float(getattr(src, "duration", 0.0) or 0.0)
+    w0, w1 = au.timeline_window(s, e, float(pad or 0.0), duration)
+    t = au.timeline_time_at(x, au.TIMELINE_WIDTH, w0, w1)
+    edge = "start" if abs(t - s) <= abs(t - e) else "end"
+    s, e = _apply_edge(edge, t, s, e, src)
+    return (s, e, _dur_md(s, e),
+            _timeline_image(loudness, transcript, src, s, e, pad),
+            _clip_preview(src, s, e))
+
+
+def _context_preview(src, start, end, pad):
+    """Play the padded window — the clip plus the lead-in and tail around it.
+
+    Reuses the ordinary preview cutter with wider bounds, so it is cached by those
+    bounds like any other preview and needs no new pipeline code.
+    """
+    if not src:
+        return gr.update()
+    duration = float(getattr(src, "duration", 0.0) or 0.0)
+    try:
+        w0, w1 = au.timeline_window(float(start), float(end), float(pad or 0.0), duration)
+    except (TypeError, ValueError):
+        return gr.update()
+    return _clip_preview(src, w0, w1)
 
 
 def _set_keeps(value: bool):
@@ -685,12 +770,13 @@ def _make_slot_refresh(i):
     return fn
 
 
-def populate_slots(clips, transcript, loudness=None, src=None):
+def populate_slots(clips, transcript, loudness=None, src=None, pad=None):
     """Fill the fixed review slots from the analyzed clips. Returns updates for
     [review_section, summary] + per-slot
     [card, header, title, video, keep, start, end, duration, reason, transcript,
-    level strip]."""
+    context timeline]."""
     clips = clips or []
+    pad = config.CLIP_CONTEXT_SECONDS if pad is None else pad
     out = [gr.update(visible=bool(clips)), _summary_from_clips(clips)]
     for i in range(MAX_SLOTS):
         if i < len(clips):
@@ -709,17 +795,21 @@ def populate_slots(clips, transcript, loudness=None, src=None):
                 gr.update(value=_dur_md(s, e)),
                 gr.update(value=f"_{c.get('reason', '')}_"),
                 gr.update(value=_clip_words(transcript, s, e)),
-                gr.update(value=_strip_html(loudness, s, e)),
+                gr.update(value=_timeline_image(loudness, transcript, src, s, e, pad)),
             ]
         else:
+            # The last entry is the timeline, now a gr.Image: it must be cleared
+            # with None, not "". Gradio reads a string as a file path, and the
+            # empty one resolves to the cwd — which raises IsADirectoryError and
+            # takes the whole slot refresh down with it.
             out += [gr.update(visible=False), gr.update(), gr.update(value=""),
                     gr.update(value=None), gr.update(value=False),
                     gr.update(), gr.update(), gr.update(value=""),
-                    gr.update(), gr.update(value=""), gr.update(value="")]
+                    gr.update(), gr.update(value=""), gr.update(value=None)]
     return out
 
 
-def resort_clips(order, clips, transcript, loudness, src, *rest):
+def resort_clips(order, clips, transcript, loudness, src, pad, *rest):
     """Re-order the review cards by score or timeline position, carrying over the
     user's current Keep/Title/Start/End edits (videos revert to the analyzed
     preview — hit ▶ Preview to re-cut an edited one)."""
@@ -738,7 +828,7 @@ def resort_clips(order, clips, transcript, loudness, src, *rest):
         clips.sort(key=lambda c: float(c.get("start", 0)))
     else:
         clips.sort(key=lambda c: float(c.get("score", 0)), reverse=True)
-    return [clips] + populate_slots(clips, transcript, loudness, src)
+    return [clips] + populate_slots(clips, transcript, loudness, src, pad)
 
 
 def _results_md(clips: list[dict]) -> str:
@@ -860,6 +950,10 @@ def build_demo() -> "gr.Blocks":
                 keep_none_btn = gr.Button("🚫 Keep none", scale=1)
                 sort_order = gr.Radio(["score", "timeline"], value="score",
                                       label="Sort clips by", scale=2)
+                context_s = gr.Slider(
+                    0, 120, value=config.CLIP_CONTEXT_SECONDS, step=5, scale=2,
+                    label="Timeline context ± (s)",
+                    info="how much either side of each clip the timeline shows")
             for _row in range(0, MAX_SLOTS, 2):
                 with gr.Row(equal_height=False):
                     for _col in range(2):
@@ -869,7 +963,11 @@ def build_demo() -> "gr.Blocks":
                             _title = gr.Textbox(label="Title", lines=1,
                                                 placeholder="clip title (used in metadata)")
                             _vid = gr.Video(interactive=False, height=240)
-                            _strip = gr.HTML(elem_classes=["level-strip"])
+                            # A real Image (not HTML) so clicks can retime an
+                            # edge; fed an ndarray, so nothing is served off disk.
+                            _strip = gr.Image(
+                                show_label=False, interactive=False,
+                                container=False, elem_classes=["level-strip"])
                             _dur = gr.Markdown()
                             with gr.Row():
                                 _keep = gr.Checkbox(value=True, label="Keep", scale=1)
@@ -888,10 +986,14 @@ def build_demo() -> "gr.Blocks":
                                 for _d in NUDGE_STEPS:
                                     _enudge.append(gr.Button(f"{_d:+g}s", scale=1,
                                                              min_width=52))
+                            # Two rows of two: four buttons on one row wraps the
+                            # last one onto a line of its own in a narrow card.
                             with gr.Row():
-                                _prev = gr.Button("▶ Preview", scale=2)
-                                _capprev = gr.Button("🎬 Captions", scale=2)
-                                _reset = gr.Button("↺", scale=0, min_width=44)
+                                _prev = gr.Button("▶ Clip", scale=1, min_width=80)
+                                _ctxprev = gr.Button("▶ +context", scale=1, min_width=80)
+                            with gr.Row():
+                                _capprev = gr.Button("🎬 Captions", scale=1, min_width=80)
+                                _reset = gr.Button("↺ Reset", scale=1, min_width=80)
                             with gr.Accordion("📝 Transcript", open=False):
                                 _script = gr.Markdown()
                             _reason = gr.Markdown()
@@ -900,7 +1002,8 @@ def build_demo() -> "gr.Blocks":
                             "vid": _vid, "strip": _strip, "dur": _dur,
                             "keep": _keep, "start": _start, "end": _end,
                             "snudge": _snudge, "enudge": _enudge,
-                            "prev": _prev, "capprev": _capprev, "reset": _reset,
+                            "prev": _prev, "ctxprev": _ctxprev,
+                            "capprev": _capprev, "reset": _reset,
                             "script": _script, "reason": _reason})
             with gr.Row():
                 export_btn = gr.Button("② Export kept clips (reframe + captions)",
@@ -958,7 +1061,8 @@ def build_demo() -> "gr.Blocks":
             outputs=[log, status, progress, clips_state, src_state, transcript_state,
                      loudness_state],
         ).then(populate_slots,
-               inputs=[clips_state, transcript_state, loudness_state, src_state],
+               inputs=[clips_state, transcript_state, loudness_state, src_state,
+                       context_s],
                outputs=slot_outputs)
 
         keeps = [r["keep"] for r in clip_rows]
@@ -972,16 +1076,29 @@ def build_demo() -> "gr.Blocks":
         # populate_slots don't trigger an event cascade.
         for i, r in enumerate(clip_rows):
             bounds = [src_state, r["start"], r["end"]]
-            strip_in = [loudness_state, r["start"], r["end"]]
+            tl_in = [loudness_state, transcript_state, src_state,
+                     r["start"], r["end"], context_s]
 
             def _wire_after_trim(ev):
-                """Every bound change refreshes the summary and the energy strip."""
+                """Every bound change refreshes the summary and the timeline."""
                 return ev.then(
                     selection_summary, inputs=summary_inputs,
                     outputs=summary_md, queue=False,
-                ).then(_strip_html, inputs=strip_in, outputs=r["strip"], queue=False)
+                ).then(_timeline_image, inputs=tl_in, outputs=r["strip"], queue=False)
 
             r["prev"].click(_clip_preview, inputs=bounds, outputs=r["vid"], queue=False)
+            # Clicking the timeline retimes whichever edge is nearer. It emits both
+            # bounds, so it goes through the same summary/timeline refresh as a trim.
+            _wire_after_trim(r["strip"].select(
+                _timeline_click,
+                inputs=[src_state, loudness_state, transcript_state, context_s,
+                        r["start"], r["end"]],
+                outputs=[r["start"], r["end"], r["dur"], r["strip"], r["vid"]],
+                queue=False))
+            r["ctxprev"].click(
+                _context_preview,
+                inputs=[src_state, r["start"], r["end"], context_s],
+                outputs=r["vid"], queue=False)
             r["capprev"].click(
                 _captioned_preview,
                 inputs=[src_state, transcript_state, r["start"], r["end"]] + caption_controls,
@@ -1015,9 +1132,19 @@ def build_demo() -> "gr.Blocks":
             selection_summary, inputs=summary_inputs, outputs=summary_md, queue=False)
         sort_order.input(
             resort_clips,
-            inputs=([sort_order, clips_state, transcript_state, loudness_state, src_state]
-                    + keeps + starts + ends + titles),
+            inputs=([sort_order, clips_state, transcript_state, loudness_state,
+                     src_state, context_s] + keeps + starts + ends + titles),
             outputs=[clips_state] + slot_outputs, queue=False)
+
+        # Widening/narrowing the context window redraws every visible timeline.
+        # .change (not .release) so typing a value in the slider's number box works
+        # too, not just dragging. A full 12-slot redraw measures ~40 ms, so the
+        # extra fires during a drag are affordable for a localhost desktop app.
+        context_s.change(
+            _redraw_timelines,
+            inputs=[clips_state, transcript_state, loudness_state, src_state,
+                    context_s] + starts + ends,
+            outputs=[r["strip"] for r in clip_rows], queue=False)
 
         # Phase ② Export kept/edited clips (reframe + captions).
         export_inputs = [src_state, transcript_state, clips_state, captions, force]

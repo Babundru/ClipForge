@@ -33,7 +33,7 @@ ClipForge/
 │   ├── transcribe_whisper_cpp.py    GPU backend (Vulkan subprocess)
 │   ├── score.py                     LLM transcript scoring + global re-rank (podcast)
 │   ├── moments.py                   signal-based moment detection (gaming selection)
-│   ├── audio.py                     16 kHz WAV, streamed loudness envelope, UI strip
+│   ├── audio.py                     16 kHz WAV, loudness envelope, review timeline
 │   ├── chat.py                      optional chat-reaction OCR (gaming, Phase 2)
 │   ├── layout.py                    facecam detection + stacked/gameplay layouts
 │   ├── reframe.py                   MediaPipe face-tracking 9:16 crop
@@ -265,12 +265,20 @@ in `analyze_fn`).
   edits. Its inputs are `[order, clips, transcript, loudness, src] + keeps +
   starts + ends + titles`; `export_fn` takes the same four `MAX_SLOTS`-long blocks
   after its five leading args, then the 11 caption controls.
-- Each card has **four trim steppers per edge** (`NUDGE_STEPS = -5/-1/+1/+5 s`,
-  wired via `_make_nudge(edge, delta)`) so both edges widen *and* shorten; an
-  editable **title** textbox that flows into export/metadata; a **🎬 Captions**
-  button (`preview.extract_captioned_clip`) that burns the live style into that
-  window; and an **audio-energy strip** (`audio.render_strip` → a `data:` PNG URI
-  in a `gr.HTML`, not a file) under the video.
+- Each card has a **context timeline** (`audio.render_timeline` → an ndarray in a
+  `gr.Image`), **four trim steppers per edge** (`NUDGE_STEPS = -5/-1/+1/+5 s`,
+  wired via `_make_nudge`) so both edges widen *and* shorten; an editable
+  **title** textbox that flows into export/metadata; and **▶ +context** /
+  **🎬 Captions** previews.
+- **The timeline is the clip's editing surface.** It draws `[start-pad, end+pad]`
+  (`audio.timeline_window`, pad from the review panel's slider): energy across the
+  window, clip region bright / padding dimmed, edge markers, a speech row, mm:ss
+  labels. Clicking it moves whichever edge is nearer — `gr.Image.select` reports
+  `evt.index` in **the image's own pixels** (verified: a click 25% across a
+  900px-wide image displayed at 535px reports x=225, not 130), and
+  `audio.timeline_time_at` is the exact inverse of the renderer's t→x mapping, so
+  the two must stay in step. `_apply_edge` does the clamping for **both** the
+  steppers and the clicks — don't fork it.
 - `selection_summary` recomputes the live "Keeping X / Y · total length" line
   from the slot values; it takes `[clips] + keeps + starts + ends` (each `MAX_SLOTS`
   long) — the slicing (`rest[0:M]`, `rest[M:2M]`, `rest[2M:3M]`) assumes that order.
@@ -399,6 +407,11 @@ process in mind:
 - **Gradio dropdowns + glass**: `backdrop-filter` on a card creates a stacking
   context that hides dropdown menus. It lives on `.glass-card::before`, not on
   the card. Keep it that way.
+- **A `gr.Image` renders inside a `<button>`**, so `.some-class button
+  {display:none}` (meant for its download/fullscreen toolbar) hides the image
+  itself. Hide `.icon-buttons`/`.top-panel` instead. Equally, clearing an Image
+  with `gr.update(value="")` raises `IsADirectoryError` — Gradio reads a string as
+  a path and the empty one resolves to the cwd. Clear with `None`.
 - **Gradio ColorPicker** is a `button.dialog-button` with an inline `background`
   colour — exclude it from generic `button` background overrides
   (`:not(.dialog-button)`) or the swatch vanishes.

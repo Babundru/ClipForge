@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 import config
-from utils import LogFn, null_log, run_command, read_json, write_json
+from utils import LogFn, null_log, mmss, run_command, read_json, write_json
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +174,7 @@ def analyze_loudness(
 
 
 # ---------------------------------------------------------------------------
-# Cached track + review-UI strip
+# Cached track + review-UI context timeline
 # ---------------------------------------------------------------------------
 def _track_cache_path(fingerprint: str) -> Path:
     return config.CACHE_DIR / f"{fingerprint}.loudness.json"
@@ -217,51 +217,155 @@ def load_track(
     return track
 
 
-def render_strip(
+# Pixel width the timeline is rendered at. The click handler converts an x back
+# to a time against this, so both sides must use the same number.
+TIMELINE_WIDTH = 900
+TIMELINE_HEIGHT = 110
+
+
+def timeline_window(start: float, end: float, pad: float,
+                    duration: float = 0.0) -> tuple[float, float]:
+    """The time span a clip's context timeline covers: ``[start-pad, end+pad]``,
+    clamped to the video.
+
+    Shared by the renderer and the click handler — a click maps back to a time
+    through this same window, so the two must never disagree about what span the
+    picture represents. Near the start or end of the video the window is
+    asymmetric (it simply stops), which is correct: there is no footage to show.
+    """
+    start = max(0.0, float(start))
+    end = max(start, float(end))
+    pad = max(0.0, float(pad))
+    w0 = max(0.0, start - pad)
+    w1 = end + pad
+    if duration and duration > 0:
+        w1 = min(w1, float(duration))
+        w0 = min(w0, max(0.0, w1 - 1.0))
+    if w1 <= w0:
+        w1 = w0 + max(1.0, end - start)
+    return w0, w1
+
+
+def timeline_time_at(x: float, width: int, w0: float, w1: float) -> float:
+    """Pixel column -> time, the exact inverse of the renderer's t -> x mapping."""
+    if width <= 1:
+        return w0
+    frac = min(max(float(x) / float(width - 1), 0.0), 1.0)
+    return w0 + frac * (w1 - w0)
+
+
+def _x_of(t: float, width: int, w0: float, w1: float) -> int:
+    span = (w1 - w0) or 1.0
+    return int(round(min(max((t - w0) / span, 0.0), 1.0) * (width - 1)))
+
+
+def render_timeline(
     track: Optional["LoudnessTrack"],
     start: float,
     end: float,
     *,
-    width: int = 460,
-    height: int = 54,
-) -> Optional[str]:
-    """Draw the audio energy across ``[start, end]`` as a ``data:`` PNG URI.
+    pad: float,
+    duration: float = 0.0,
+    words: Optional[list] = None,
+    width: int = TIMELINE_WIDTH,
+    height: int = TIMELINE_HEIGHT,
+):
+    """Draw the clip in its surrounding context as an RGB ndarray, or None.
 
-    Shown under each review clip so it's obvious where the peak sits — i.e. which
-    edge to trim. Returned inline rather than as a file: at ~2 KB it costs less
-    than the HTTP round trip, and it keeps these purely decorative images out of
-    the preview cache (nothing to clean up, nothing to serve). Best-effort:
-    returns None if there's nothing to draw.
+    Shows ``[start-pad, end+pad]``: audio energy across the whole window, the clip
+    region at full brightness with the padding dimmed, edge markers, a speech row
+    showing where words fall, and mm:ss labels. The point is to make the two
+    questions you actually have answerable at a glance — does the sentence carry
+    on past the end, and does the interesting part start before the beginning.
+
+    Returned as an array rather than a file or data URI because ``gr.Image`` only
+    fires ``.select()`` (used for click-to-retime) when it is a real Image
+    component, and handing Gradio an array keeps these out of the preview cache
+    and away from the ``allowed_paths`` file-serving rules entirely.
     """
-    if track is None or end <= start:
-        return None
-    vals = track.values_in(start, end)
-    if not vals:
-        return None
     try:
-        import base64
-
         import cv2
         import numpy as np
     except ImportError:
         return None
 
-    # Resample the window onto one value per output column.
-    src = np.asarray(vals, dtype="float32")
-    xs = np.linspace(0, len(src) - 1, num=width) if len(src) > 1 else np.zeros(width)
-    cols = np.interp(xs, np.arange(len(src)), src) if len(src) > 1 else np.repeat(src, width)
-    cols = np.clip(cols, 0.0, 1.0)
-
-    img = np.zeros((height, width, 4), dtype="uint8")  # BGRA, transparent
-    bar = np.clip((cols * (height - 6)).astype("int32"), 1, height - 6)
-    peak_x = int(np.argmax(cols))
-    for x in range(width):
-        h = int(bar[x])
-        # Apple-blue bars, brighter at the loudest column.
-        colour = (255, 132, 10, 235) if abs(x - peak_x) <= 1 else (255, 178, 90, 170)
-        img[height - 2 - h: height - 2, x] = colour
-
-    ok, buf = cv2.imencode(".png", img)
-    if not ok:
+    w0, w1 = timeline_window(start, end, pad, duration)
+    span = w1 - w0
+    if span <= 0:
         return None
-    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+    has_audio = track is not None and bool(getattr(track, "times", None))
+    if not has_audio and not words:
+        return None
+
+    # --- geometry ---------------------------------------------------------
+    lab_h, bar_top, bar_bot = 19, 24, 86
+    speech_top, speech_bot = 91, 99
+    img = np.full((height, width, 3), (18, 21, 31), dtype="uint8")
+
+    sx = _x_of(max(w0, float(start)), width, w0, w1)
+    ex = _x_of(min(w1, float(end)), width, w0, w1)
+
+    # clip region tint, so the selection reads before anything else does
+    img[lab_h:height - 4, sx:max(sx + 1, ex)] = (28, 38, 58)
+
+    # --- audio energy -----------------------------------------------------
+    if has_audio:
+        vals = track.values_in(w0, w1)
+        if vals:
+            src = np.asarray(vals, dtype="float32")
+            if len(src) > 1:
+                xs = np.linspace(0, len(src) - 1, num=width)
+                cols = np.interp(xs, np.arange(len(src)), src)
+            else:
+                cols = np.repeat(src, width)
+            cols = np.clip(cols, 0.0, 1.0)
+            usable = bar_bot - bar_top
+            bars = np.clip((cols * usable).astype("int32"), 1, usable)
+            for x in range(width):
+                inside = sx <= x <= ex
+                img[bar_bot - int(bars[x]):bar_bot, x] = (
+                    (59, 157, 255) if inside else (72, 92, 122))
+
+    # --- speech row: where words actually are ------------------------------
+    if words:
+        # words are ascending; stop as soon as we pass the window rather than
+        # walking the whole transcript (a 3h VOD has tens of thousands of them).
+        for w in words:
+            try:
+                ws, we = float(w["start"]), float(w["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if we < w0:
+                continue
+            if ws > w1:
+                break
+            a = _x_of(max(ws, w0), width, w0, w1)
+            b = max(a + 1, _x_of(min(we, w1), width, w0, w1))
+            inside = sx <= a <= ex
+            img[speech_top:speech_bot, a:b] = (
+                (196, 226, 255) if inside else (104, 122, 148))
+
+    # --- clip edges --------------------------------------------------------
+    for x in (sx, ex):
+        img[lab_h:height - 4, max(0, x - 1):x + 1] = (255, 255, 255)
+
+    # --- labels ------------------------------------------------------------
+    # Drawn at 900px but displayed around 60% of that, so the labels need
+    # to be larger here than they look at full size.
+    font, scale, thick = cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1
+    dim, bright = (128, 140, 162), (210, 226, 250)
+
+    def _text(x, s, colour, anchor="left"):
+        (tw, _), _ = cv2.getTextSize(s, font, scale, thick)
+        if anchor == "right":
+            x -= tw
+        elif anchor == "mid":
+            x -= tw // 2
+        cv2.putText(img, s, (int(min(max(x, 2), width - tw - 2)), 15),
+                    font, scale, colour, thick, cv2.LINE_AA)
+
+    _text(2, mmss(w0), dim)
+    _text(width - 2, mmss(w1), dim, anchor="right")
+    _text(sx, mmss(start), bright, anchor="mid")
+    _text(ex, mmss(end), bright, anchor="mid")
+    return img
