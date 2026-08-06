@@ -308,6 +308,25 @@ Everything is keyed by the video fingerprint (`<fp>`), under `cache/`:
 `--force` (CLI) / **Ignore cache** (UI) recomputes everything. Existing output
 clips are also skipped when present unless `force`.
 
+## Scoring-model providers
+`config.PROVIDERS` maps a provider id → base URL + API-key env var + curated
+`recommended` names. Every provider speaks the OpenAI chat API, so `score._client`
+only swaps `base_url`/key. Model specs are **`provider:id`** (`openai:gpt-4o-mini`);
+a bare id means LM Studio, which is what every pre-existing `.env` and cache key
+holds — `config.split_model()` is the only place that parsing lives, and it splits
+on a *known provider* prefix so Ollama tags (`qwen2.5:14b`) and OpenRouter paths
+(`meta-llama/…`) survive. `score._api_model()` strips the prefix before the wire
+call; forgetting it sends a model id the provider doesn't know.
+`score.available_models()` builds the menu from each configured provider's live
+`/v1/models` (never raises), and the curated names appear as greyed suggestions
+when a provider has no key yet.
+
+**Local stays the default on purpose.** `ui._model_choices` only ever auto-selects
+a *local* model; if none is running it selects nothing and says so, rather than
+quietly falling back to a reachable cloud model and shipping the transcript off
+the machine. Picking a cloud model is always an explicit act and the status line
+says what it means.
+
 ## Configuration (`.env`)
 Copy `.env.example` → `.env`; every knob is documented there and read in
 `config.py`. Most load-bearing: `COMPUTE_MODE`, `CONTENT_MODE`, `LAYOUT`,

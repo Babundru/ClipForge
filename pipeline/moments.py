@@ -214,8 +214,8 @@ def _align_end(t_desired: float, phrase_ends: list[float], search: float) -> flo
 # ---------------------------------------------------------------------------
 # LLM titling (best-effort; signals still rank)
 # ---------------------------------------------------------------------------
-def _clip_text(words: list[dict], start: float, end: float) -> str:
-    local = captions_mod.words_in_range(words, start, end)
+def _clip_text(words: list[dict], start: float, end: float, index=None) -> str:
+    local = captions_mod.words_in_range(words, start, end, index)
     return " ".join(str(w.get("word", "")) for w in local).strip()
 
 
@@ -237,22 +237,25 @@ def _title_clips(clips, words, model, log: LogFn, cancel_event=None) -> None:
     any failure falls back to a generic, timestamp-based title."""
     try:
         system_prompt = config.GAMING_TITLING_PROMPT_PATH.read_text(encoding="utf-8")
-        client = score_mod._client(timeout=120.0)
+        client = score_mod._client(timeout=120.0, model=model)
     except Exception as e:
         log(f"  titling unavailable ({e}); using generic titles")
         client = None
         system_prompt = ""
 
+    # One index shared by every clip's excerpt, rather than a full transcript
+    # scan per clip.
+    w_index = captions_mod.build_word_index(words)
     try:
         for c in clips:
             if cancel_event is not None and cancel_event.is_set():
                 raise Cancelled("Stopped by user")
-            text = _clip_text(words, c["start"], c["end"])
+            text = _clip_text(words, c["start"], c["end"], w_index)
             title, reason, llm_score = "", "", None
             if client is not None:
                 try:
                     resp = client.chat.completions.create(
-                        model=model,
+                        model=score_mod._api_model(model),
                         messages=[
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": f"Clip transcript:\n{text or '(no speech)'}"},

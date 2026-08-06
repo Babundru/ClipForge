@@ -42,6 +42,30 @@ long video  ─▶ download ─▶ transcribe ─▶ score (local LLM) ─▶ re
 
 ---
 
+
+## Choosing a scoring model
+
+The **Scoring model** menu lists everything you can pick right now, built by
+querying each configured provider's `/v1/models` rather than from a hardcoded
+list, so it reflects what is actually loadable:
+
+- **🖥 local** — LM Studio and Ollama. No key, nothing leaves the machine.
+- **☁ cloud** — OpenAI, Anthropic, Groq, OpenRouter, DeepSeek. Each appears once
+  you set its API key (`OPENAI_API_KEY` and friends) in `.env`.
+- **⭐** marks the recommended picks, which sort to the top. A provider with no
+  key still shows its suggestions, greyed, so you can see what a key would unlock.
+
+`python main.py --list-models` prints the same catalogue, and `--model` /
+`LM_STUDIO_MODEL` accept the same identifiers: a bare id means LM Studio
+(`qwen2.5-14b-instruct`), anything else is `provider:id`
+(`openai:gpt-4o-mini`, `ollama:qwen2.5:14b`).
+
+> **Cloud models send your transcript.** ClipForge is offline by default and stays
+> that way unless you deliberately choose a ☁ model — the app never auto-selects
+> one, even if no local server is running, and the status line tells you when a
+> pick means transcript text leaves the machine. Video and audio never leave
+> either way; only the transcript text is sent, and only for scoring.
+
 ## Compute modes
 
 ClipForge is built for an **AMD GPU (e.g. RX 6750 XT)** — the GPU path uses Vulkan
@@ -125,7 +149,7 @@ ffmpeg -encoders | grep amf
 If you don't see it, GPU encoding won't work — use `COMPUTE_MODE=cpu` or install a
 full ffmpeg build.
 
-### 3. LM Studio (the scoring brain)
+### 3. A scoring model (LM Studio, Ollama, or a cloud provider)
 1. Download and install **LM Studio**: <https://lmstudio.ai>
 2. In the **Search** tab, download an instruction-tuned model. A 7B–14B model
    works well, e.g. `qwen2.5-14b-instruct` or `qwen2.5-7b-instruct`.
@@ -225,8 +249,8 @@ clips you keep are saved; transient previews of un-kept clips are deleted.
 ### The interface
 
 A dark "Liquid Glass" interface: translucent cards over a soft colour mesh. It
-offers file-upload **or** URL input, a **CPU/GPU radio**, a **model dropdown
-auto-populated from LM Studio**, live per-stage progress, a log panel, a
+offers file-upload **or** URL input, a **CPU/GPU radio**, a **scoring-model menu**
+(⭐ recommended, 🖥 local, ☁ cloud — see below), live per-stage progress, a log panel, a
 **🎯 Clip selection panel** (clip count, swappable alternates, min/max clip
 length), a **caption studio** (template + live preview), and a results gallery
 with thumbnails, scores, reasons, and download buttons. The two config panels

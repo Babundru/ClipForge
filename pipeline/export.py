@@ -311,6 +311,9 @@ def export_clips(
     # What each already-rendered file was rendered *from*, so edits aren't lost.
     render_index = {} if force else _load_render_index(out_dir)
     new_index: dict = {}
+    # One word index for the whole batch: every clip's captions slice the same
+    # transcript, and a full scan per clip is ~3 ms on a 3 h VOD.
+    word_index = captions_mod.build_word_index(transcript.get("words") or [])
 
     if use_captions:
         log(f"Caption template: {style.name} (animation={style.animation}, "
@@ -345,7 +348,7 @@ def export_clips(
                     ass_path = captions_mod.generate_ass(
                         words, clip,
                         str(config.CACHE_DIR / f"{source.fingerprint}_{stem}.ass"),
-                        style, log)
+                        style, log, index=word_index)
                 if use_layout:
                     fps = layout_plan.fps
                     frames = layout_mod.iter_layout_frames(source.path, clip, layout_plan, log)

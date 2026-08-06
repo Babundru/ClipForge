@@ -267,6 +267,7 @@ def render_timeline(
     pad: float,
     duration: float = 0.0,
     words: Optional[list] = None,
+    word_index: Optional[list] = None,
     width: int = TIMELINE_WIDTH,
     height: int = TIMELINE_HEIGHT,
 ):
@@ -328,9 +329,17 @@ def render_timeline(
 
     # --- speech row: where words actually are ------------------------------
     if words:
-        # words are ascending; stop as soon as we pass the window rather than
-        # walking the whole transcript (a 3h VOD has tens of thousands of them).
-        for w in words:
+        # Start from the window rather than the top of the transcript: with an
+        # index this is a binary search, without one it still stops early.
+        if word_index:
+            from bisect import bisect_left as _bl
+            lo = max(0, _bl(word_index, w0) - 4)
+        else:
+            lo = 0
+        # Walk by index: slicing `words[lo:]` would copy the rest of the
+        # transcript (tens of thousands of dicts) on every single render.
+        for wi in range(lo, len(words)):
+            w = words[wi]
             try:
                 ws, we = float(w["start"]), float(w["end"])
             except (KeyError, TypeError, ValueError):

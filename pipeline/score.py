@@ -46,55 +46,108 @@ class ClipCandidate:
 # ---------------------------------------------------------------------------
 # LM Studio client
 # ---------------------------------------------------------------------------
-def _client(timeout: float = 600.0):
+def _client(timeout: float = 600.0, model: Optional[str] = None):
+    """OpenAI-compatible client aimed at whichever provider ``model`` names.
+
+    Every supported provider speaks the same API, so switching between LM Studio,
+    Ollama and a cloud service is only a base_url and a key. ``model`` may be a
+    bare id (LM Studio, the historical form) or ``provider:id``.
+    """
     try:
         from openai import OpenAI
     except ImportError as e:  # pragma: no cover
         raise RuntimeError("openai SDK not installed. `pip install openai`") from e
+    pid, _ = config.split_model(model if model is not None else config.lm_studio_model())
+    provider = config.PROVIDERS.get(pid) or config.PROVIDERS[config.DEFAULT_PROVIDER]
+    if not provider.local and not provider.api_key:
+        raise RuntimeError(
+            f"{provider.label} needs an API key: set {provider.api_key_env} in your "
+            f".env (or pick a local model instead).")
     return OpenAI(
-        base_url=config.lm_studio_url(),
-        api_key=config.LM_STUDIO_API_KEY,
+        base_url=config.provider_base_url(pid),
+        api_key=provider.api_key,
         timeout=timeout,
         max_retries=0,  # we handle retries ourselves
     )
 
 
-def list_models() -> list[str]:
-    """Return model ids advertised by LM Studio's /v1/models, or raise."""
+def list_models(provider_id: str = config.DEFAULT_PROVIDER) -> list[str]:
+    """Model ids advertised by one provider's /v1/models, or raise."""
+    provider = config.PROVIDERS.get(provider_id) or config.PROVIDERS[config.DEFAULT_PROVIDER]
     try:
-        resp = _client(timeout=15.0).models.list()
+        resp = _client(timeout=15.0, model=f"{provider_id}:").models.list()
         return [m.id for m in resp.data]
     except Exception as e:
+        where = config.provider_base_url(provider_id)
+        hint = ("Is the Local Server running and a model loaded?" if provider.local
+                else f"Is {provider.api_key_env} set and valid?")
         raise RuntimeError(
-            f"Cannot reach LM Studio at {config.lm_studio_url()}. "
-            f"Is the Local Server running and a model loaded?\n  ({e})"
-        ) from e
+            f"Cannot reach {provider.label} at {where}. {hint}\n  ({e})") from e
+
+
+def available_models(log: LogFn = null_log) -> list[dict]:
+    """Every model the user could pick right now, for the UI menu.
+
+    One entry per model: ``{value, label, provider, local, recommended, available}``.
+    Configured providers are probed live, so the list is whatever is genuinely
+    loadable rather than a hardcoded guess. Providers with no key are still
+    represented by their curated suggestions, marked unavailable, so it is obvious
+    what setting a key would unlock. Never raises — a provider that is down simply
+    contributes nothing.
+    """
+    out: list[dict] = []
+    for pid, p in config.PROVIDERS.items():
+        live: list[str] = []
+        if p.configured:
+            try:
+                live = list_models(pid)
+            except Exception as e:
+                log(f"  {p.label}: unavailable ({str(e).splitlines()[0]})")
+        rec = set(p.recommended)
+        # Recommended first, then the rest alphabetically — a long cloud catalogue
+        # is unusable otherwise.
+        for mid in sorted(live, key=lambda m: (m not in rec, m.lower())):
+            out.append({"value": f"{pid}:{mid}", "label": mid, "provider": p.label,
+                        "local": p.local, "recommended": mid in rec, "available": True})
+        if not live:
+            for mid in p.recommended:
+                out.append({"value": f"{pid}:{mid}", "label": mid, "provider": p.label,
+                            "local": p.local, "recommended": True, "available": False})
+    return out
 
 
 def ensure_server(log: LogFn = null_log) -> list[str]:
-    """Ping LM Studio on startup; list models or fail with a clear message."""
-    models = list_models()
+    """Check the selected model's provider is reachable before a scoring run."""
+    pid, _ = config.split_model(config.lm_studio_model())
+    provider = config.PROVIDERS.get(pid) or config.PROVIDERS[config.DEFAULT_PROVIDER]
+    models = list_models(pid)
     if not models:
         raise RuntimeError(
-            f"LM Studio is reachable at {config.lm_studio_url()} but reports no "
-            f"loaded models. Load a model in the Local Server tab."
-        )
-    log(f"LM Studio OK — {len(models)} model(s): {', '.join(models)}")
+            f"{provider.label} is reachable at {config.provider_base_url(pid)} but "
+            f"reports no models." + (" Load one in the Local Server tab."
+                                     if provider.local else ""))
+    shown = ", ".join(models[:6]) + (" …" if len(models) > 6 else "")
+    log(f"{provider.label} OK — {len(models)} model(s): {shown}")
+    if not provider.local:
+        log(f"  ⚠ {provider.label} is a cloud service: transcript text for this "
+            f"video will be sent to it.")
     return models
 
 
 def resolve_model(models: Optional[list[str]] = None) -> str:
     """Pick the model to use: the configured one when set, else the first available.
 
-    A configured id that LM Studio doesn't advertise is still honoured — the user
-    may have loaded it since we listed, and the request will report the real error.
+    Returns the full ``provider:id`` form. A configured id the provider doesn't
+    advertise is still honoured — it may have been loaded since we listed, and the
+    request itself will report the real error.
     """
     configured = config.lm_studio_model()
     if configured:
-        return configured
+        pid, mid = config.split_model(configured)
+        return f"{pid}:{mid}"
     if models is None:
         models = list_models()
-    return models[0]
+    return f"{config.DEFAULT_PROVIDER}:{models[0]}"
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +329,11 @@ _REPAIR_INSTRUCTION = (
 )
 
 
+def _api_model(spec: str) -> str:
+    """Strip the provider prefix — the wire protocol wants the bare model id."""
+    return config.split_model(spec)[1]
+
+
 def _complete_json(client, model: str, system_prompt: str, user_text: str,
                    log: LogFn, *, repair_instruction: str, max_tokens: int,
                    temperature: float, cancel_event=None, label: str = "chunk"):
@@ -297,7 +355,7 @@ def _complete_json(client, model: str, system_prompt: str, user_text: str,
             raise Cancelled("Stopped by user")
         try:
             resp = client.chat.completions.create(
-                model=model,
+                model=_api_model(model),
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -486,23 +544,32 @@ def merge_candidates(
 # ---------------------------------------------------------------------------
 # Global re-rank — make scores comparable across chunks
 # ---------------------------------------------------------------------------
-def _excerpt(words: list[dict], start: float, end: float, max_chars: int) -> str:
+def _excerpt(words: list[dict], start: float, end: float, max_chars: int,
+             index: Optional[list[float]] = None) -> str:
     """Flatten the speech inside a window to a single-line excerpt."""
-    local = captions_mod.words_in_range(words, start, end)
+    local = captions_mod.words_in_range(words, start, end, index)
     text = " ".join(str(w.get("word", "")) for w in local).strip()
     text = re.sub(r"\s+", " ", text)
-    if len(text) > max_chars:
-        text = text[:max_chars].rsplit(" ", 1)[0] + " …"
-    return text
+    return _clip_text_to(text, max_chars)
 
 
-def _rerank_prompt_body(cands: list[ClipCandidate], words: list[dict],
+def _clip_text_to(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rsplit(" ", 1)[0] + " …"
+
+
+def _rerank_prompt_body(cands: list[ClipCandidate], excerpts: list[str],
                         excerpt_chars: int) -> str:
+    """Render the candidate list. Excerpts are extracted **once** by the caller and
+    merely truncated here — the fit-trimming loop below re-renders this body
+    several times, and re-slicing the transcript each pass costs ~85 ms per pass on
+    a 3 h VOD for text that never changes."""
     parts = []
-    for i, c in enumerate(cands):
+    for i, (c, ex) in enumerate(zip(cands, excerpts)):
         parts.append(
             f'#{i} [{mmss(c.start)}, {c.duration:.0f}s] "{c.title}"\n'
-            f"    excerpt: {_excerpt(words, c.start, c.end, excerpt_chars) or '(no speech)'}"
+            f"    excerpt: {_clip_text_to(ex, excerpt_chars) or '(no speech)'}"
         )
     return "Candidates:\n" + "\n".join(parts)
 
@@ -536,13 +603,19 @@ def rerank_candidates(client, model: str, cands: list[ClipCandidate],
     )
     subject = cands[: max(1, config.RERANK_MAX_CANDIDATES)]
     excerpt_chars = max(80, config.RERANK_EXCERPT_CHARS)
-    body = _rerank_prompt_body(subject, words, excerpt_chars)
+    # Slice the transcript once, at full length; the loops below only shorten
+    # strings. One shared word index keeps each slice a binary search.
+    w_index = captions_mod.build_word_index(words)
+    excerpts = [_excerpt(words, c.start, c.end, excerpt_chars, w_index)
+                for c in subject]
+    body = _rerank_prompt_body(subject, excerpts, excerpt_chars)
     while len(body) > budget_chars and excerpt_chars > 80:
         excerpt_chars = max(80, excerpt_chars // 2)
-        body = _rerank_prompt_body(subject, words, excerpt_chars)
+        body = _rerank_prompt_body(subject, excerpts, excerpt_chars)
     while len(body) > budget_chars and len(subject) > 2:
         subject = subject[: len(subject) * 3 // 4]
-        body = _rerank_prompt_body(subject, words, excerpt_chars)
+        excerpts = excerpts[: len(subject)]
+        body = _rerank_prompt_body(subject, excerpts, excerpt_chars)
 
     log(f"Re-ranking {len(subject)} candidate(s) head-to-head (one request)…")
     # Telling the model exactly how many objects to return is what makes the
@@ -653,7 +726,7 @@ def score(
     log(f"Scoring with model '{model}': {len(lines)} lines in {len(chunks)} chunk(s) "
         f"(ctx≈{config.LM_CONTEXT_TOKENS} tok, ≈{input_budget} tok/chunk)")
 
-    client = _client()
+    client = _client(model=model)
 
     all_raw: list[dict] = []
     try:

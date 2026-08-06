@@ -13,6 +13,7 @@ seen by every stage on its next call.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -120,13 +121,93 @@ def lm_studio_url() -> str:
 
 
 def lm_studio_model() -> str:
-    """Model id LM Studio should use. Empty string means 'let the caller pick'."""
+    """Selected scoring model. Empty string means 'let the caller pick'.
+
+    May be a bare id (``qwen2.5-14b-instruct`` → LM Studio, the historical form)
+    or ``provider:id`` (``openai:gpt-4o-mini``). See ``PROVIDERS``.
+    """
     return os.environ.get("LM_STUDIO_MODEL", "").strip()
 
 
 def set_lm_studio_model(model: str) -> str:
     os.environ["LM_STUDIO_MODEL"] = (model or "").strip()
     return os.environ["LM_STUDIO_MODEL"]
+
+
+# ---------------------------------------------------------------------------
+# Scoring-model providers
+# ---------------------------------------------------------------------------
+# Every provider here speaks the OpenAI chat-completions API, so the scorer only
+# ever changes `base_url` + key. Local ones need no key and keep the transcript on
+# the machine; cloud ones need an API key in the environment and DO send the
+# transcript text to that service — ClipForge stays local-only unless you pick one.
+#
+# `recommended` is a curated hint, not a hard list: the model menu is built from
+# each provider's live /v1/models, and these names are only used to mark and
+# order what is actually available (plus shown as suggestions when a provider has
+# no key yet). Edit freely as models come and go.
+@dataclass(frozen=True)
+class Provider:
+    id: str
+    label: str
+    base_url: str
+    api_key_env: str          # "" for local servers that need no key
+    local: bool
+    recommended: tuple = ()
+
+    @property
+    def api_key(self) -> str:
+        if not self.api_key_env:
+            return LM_STUDIO_API_KEY      # local servers ignore the value
+        return os.environ.get(self.api_key_env, "").strip()
+
+    @property
+    def configured(self) -> bool:
+        """Local servers are always worth probing; cloud needs a key first."""
+        return self.local or bool(self.api_key)
+
+
+PROVIDERS: dict = {p.id: p for p in (
+    Provider("lmstudio", "LM Studio (local)", "", "", True,
+             ("qwen2.5-14b-instruct", "qwen2.5-32b-instruct", "llama-3.1-8b-instruct")),
+    Provider("ollama", "Ollama (local)", "http://localhost:11434/v1", "", True,
+             ("qwen2.5:14b", "llama3.1:8b")),
+    Provider("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", False,
+             ("gpt-4o-mini", "gpt-4o")),
+    Provider("anthropic", "Anthropic", "https://api.anthropic.com/v1",
+             "ANTHROPIC_API_KEY", False, ()),
+    Provider("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", False,
+             ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")),
+    Provider("openrouter", "OpenRouter", "https://openrouter.ai/api/v1",
+             "OPENROUTER_API_KEY", False, ()),
+    Provider("deepseek", "DeepSeek", "https://api.deepseek.com/v1",
+             "DEEPSEEK_API_KEY", False, ("deepseek-chat",)),
+)}
+
+DEFAULT_PROVIDER = "lmstudio"
+
+
+def provider_base_url(pid: str) -> str:
+    """LM Studio's URL stays user-configurable via LM_STUDIO_URL."""
+    if pid == "lmstudio":
+        return lm_studio_url()
+    p = PROVIDERS.get(pid)
+    return p.base_url if p else lm_studio_url()
+
+
+def split_model(spec: str) -> tuple:
+    """``'openai:gpt-4o-mini'`` -> ``('openai', 'gpt-4o-mini')``.
+
+    A bare id means LM Studio, which is what every existing .env and cache key
+    contains. Model ids often contain '/' (OpenRouter) and ':' (Ollama tags), so
+    only split on a leading token that is a known provider.
+    """
+    spec = (spec or "").strip()
+    if ":" in spec:
+        head, rest = spec.split(":", 1)
+        if head in PROVIDERS:
+            return head, rest.strip()
+    return DEFAULT_PROVIDER, spec
 
 
 # ---------------------------------------------------------------------------

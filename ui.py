@@ -291,16 +291,73 @@ footer, .gradio-container footer{ display:none !important; }
 # ---------------------------------------------------------------------------
 # LM Studio model dropdown
 # ---------------------------------------------------------------------------
-def fetch_models():
-    try:
-        models = sc.list_models()
-    except Exception as e:
-        return gr.update(choices=[], value=None), f"⚠️ {e}"
-    if not models:
-        return gr.update(choices=[], value=None), "⚠️ LM Studio is up but no model is loaded."
+def _model_choices() -> tuple:
+    """Build the scoring-model menu: (choices, default_value, status line).
+
+    Every configured provider is probed live, so the menu lists what can actually
+    be used right now. Recommended picks are starred and sorted first; a provider
+    with no API key still shows its suggestions, greyed with the variable to set,
+    so it's obvious what is missing rather than the option simply not existing.
+    """
+    entries = sc.available_models()
+    choices, first_local = [], None
+    n_ok = n_cloud = 0
+    for e in entries:
+        star = "⭐ " if e["recommended"] else ""
+        where = "🖥" if e["local"] else "☁"
+        if e["available"]:
+            n_ok += 1
+            label = f"{star}{where} {e['label']}  ·  {e['provider']}"
+            # Only ever auto-select a LOCAL model. Defaulting to a reachable cloud
+            # one just because no local server is up would quietly start sending
+            # transcripts off the machine — that has to be a deliberate pick.
+            if e["local"] and first_local is None:
+                first_local = e["value"]
+            if not e["local"]:
+                n_cloud += 1
+        else:
+            pid = e["value"].split(":", 1)[0]
+            pv_ = config.PROVIDERS[pid]
+            need = "server not running" if pv_.local else f"set {pv_.api_key_env}"
+            label = f"{star}{where} {e['label']}  ·  {e['provider']} ({need})"
+        choices.append((label, e["value"]))
+
     current = config.lm_studio_model()
-    value = current if current in models else models[0]
-    return gr.update(choices=models, value=value), f"✅ LM Studio: {len(models)} model(s) available."
+    values = [v for _l, v in choices]
+    if current:
+        pid, mid = config.split_model(current)
+        current = f"{pid}:{mid}"
+    # An explicit earlier choice wins; otherwise fall back to a local model only.
+    value = current if current in values else first_local
+    if not choices:
+        return [], None, "⚠️ No scoring models found. Is LM Studio running?"
+    if n_ok == 0:
+        status = "⚠️ No model reachable — start LM Studio/Ollama, or set an API key."
+    elif first_local is None:
+        status = (f"⚠️ No local model running. {n_cloud} ☁ cloud model(s) are "
+                  f"available — picking one sends transcript text off this machine.")
+    else:
+        status = f"✅ {n_ok} model(s) ready"
+    return choices, value, status
+
+
+def fetch_models():
+    choices, value, status = _model_choices()
+    return gr.update(choices=choices, value=value), status
+
+
+def on_model_change(spec: str) -> str:
+    """Remember the pick, and say plainly when it stops being a local-only run."""
+    if not spec:
+        return gr.update()      # don't clobber whatever fetch_models just reported
+    config.set_lm_studio_model(spec)
+    pid, mid = config.split_model(spec)
+    provider = config.PROVIDERS.get(pid)
+    if provider and not provider.local:
+        return (f"☁ Using {provider.label} · {mid} — transcript text will be sent "
+                f"to {provider.label}. Pick a 🖥 local model to keep everything "
+                f"on this machine.")
+    return f"🖥 Using {provider.label if provider else pid} · {mid} — stays on this machine."
 
 
 def on_mode_change(mode: str) -> str:
@@ -580,10 +637,10 @@ def _dur_md(start, end) -> str:
     return f"⏱ {mmss(start)} → {mmss(end)} · **{d:.0f}s**"
 
 
-def _clip_words(transcript, start, end, max_chars: int = 420) -> str:
+def _clip_words(transcript, start, end, max_chars: int = 420, index=None) -> str:
     """What's said inside [start, end] — helps judge a clip without watching it."""
     words = (transcript or {}).get("words") or []
-    toks = [str(w.get("word", "")) for w in cap.words_in_range(words, start, end)]
+    toks = [str(w.get("word", "")) for w in cap.words_in_range(words, start, end, index)]
     text = " ".join(toks).strip()
     if not text:
         return "_(no speech in this window)_"
@@ -592,7 +649,7 @@ def _clip_words(transcript, start, end, max_chars: int = 420) -> str:
     return text
 
 
-def _timeline_image(loudness, transcript, src, start, end, pad):
+def _timeline_image(loudness, transcript, src, start, end, pad, index=None):
     """The clip drawn inside its surrounding context — see audio.render_timeline.
 
     Handed to a ``gr.Image`` as an ndarray so the component can report clicks
@@ -606,6 +663,7 @@ def _timeline_image(loudness, transcript, src, start, end, pad):
             pad=float(pad or 0.0),
             duration=float(getattr(src, "duration", 0.0) or 0.0),
             words=(transcript or {}).get("words") or None,
+            word_index=index,
         )
     except Exception:
         return None      # a decoration: never take the review grid down with it
@@ -620,11 +678,12 @@ def _redraw_timelines(clips, transcript, loudness, src, pad, *rest):
     M = MAX_SLOTS
     starts, ends = rest[0:M], rest[M:2 * M]
     n = min(len(clips or []), M)
+    w_index = cap.build_word_index((transcript or {}).get("words") or [])
     out = []
     for i in range(M):
         if i < n:
             out.append(_timeline_image(loudness, transcript, src,
-                                       starts[i], ends[i], pad))
+                                       starts[i], ends[i], pad, index=w_index))
         else:
             out.append(None)
     return out
@@ -777,6 +836,9 @@ def populate_slots(clips, transcript, loudness=None, src=None, pad=None):
     context timeline]."""
     clips = clips or []
     pad = config.CLIP_CONTEXT_SECONDS if pad is None else pad
+    # One word index for all 12 slots: each slot slices the same transcript twice
+    # (its transcript excerpt and its timeline's speech row).
+    w_index = cap.build_word_index((transcript or {}).get("words") or [])
     out = [gr.update(visible=bool(clips)), _summary_from_clips(clips)]
     for i in range(MAX_SLOTS):
         if i < len(clips):
@@ -794,8 +856,9 @@ def populate_slots(clips, transcript, loudness=None, src=None, pad=None):
                 gr.update(value=round(e, 1)),
                 gr.update(value=_dur_md(s, e)),
                 gr.update(value=f"_{c.get('reason', '')}_"),
-                gr.update(value=_clip_words(transcript, s, e)),
-                gr.update(value=_timeline_image(loudness, transcript, src, s, e, pad)),
+                gr.update(value=_clip_words(transcript, s, e, index=w_index)),
+                gr.update(value=_timeline_image(loudness, transcript, src, s, e, pad,
+                                                index=w_index)),
             ]
         else:
             # The last entry is the timeline, now a gr.Image: it must be cleared
@@ -880,8 +943,10 @@ def build_demo() -> "gr.Blocks":
                     layout = gr.Dropdown(
                         ["auto", "stacked", "gameplay", "speaker"], value=config.get_layout(),
                         label="Gaming layout", scale=2, min_width=90)
-                    model = gr.Dropdown(label="LM Studio model", choices=[], value=None,
-                                        scale=3, min_width=110)
+                    model = gr.Dropdown(
+                        label="Scoring model", choices=[], value=None,
+                        scale=3, min_width=110,
+                        info="⭐ recommended · 🖥 local · ☁ cloud (sends transcript)")
                     refresh = gr.Button("⟳", scale=0, min_width=44)
                 with gr.Row():
                     captions = gr.Checkbox(value=True, label="Burn captions")
@@ -1026,6 +1091,10 @@ def build_demo() -> "gr.Blocks":
         demo.load(fetch_models, outputs=[model, status])
         demo.load(preview_caption, inputs=caption_controls, outputs=preview_img)
         refresh.click(fetch_models, outputs=[model, status])
+        # `.input` (not `.change`): fetch_models refills this dropdown
+        # programmatically, and .change would fire then too, clobbering the
+        # status line it had just written.
+        model.input(on_model_change, inputs=model, outputs=status, queue=False)
         mode.change(on_mode_change, inputs=mode, outputs=status)
 
         # Live caption preview: re-render whenever any caption setting changes.
