@@ -695,15 +695,24 @@ def score(
     force: bool = False,
     models: Optional[list[str]] = None,
     cancel_event=None,
+    progress=None,
 ) -> list[dict]:
+    """Score the transcript into clip candidates. ``progress(frac)`` advances per
+    LM chunk — a long video is many requests and the caller's bar would otherwise
+    sit still for the whole stage."""
     model = resolve_model(models)
     sig = _cache_signature(model)
     cache = _scores_cache_path(fingerprint)
+
+    def _p(frac: float) -> None:
+        if progress:
+            progress(frac)
 
     if not force:
         cached = read_json(cache)
         if isinstance(cached, dict) and cached.get("signature") == sig and cached.get("clips"):
             log(f"Scoring cache hit: {cache.name} ({len(cached['clips'])} clips)")
+            _p(1.0)
             return cached["clips"]
 
     words = transcript.get("words", [])
@@ -729,6 +738,9 @@ def score(
     client = _client(model=model)
 
     all_raw: list[dict] = []
+    # Chunk requests are the bulk of the stage; leave the last tenth for the
+    # optional re-rank request that follows them.
+    span = 0.9 if (config.RERANK_ENABLED and len(chunks) > 1) else 1.0
     try:
         for idx, chunk in enumerate(chunks, 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -738,6 +750,7 @@ def score(
                                cancel_event=cancel_event)
             log(f"    chunk {idx}: {len(raw)} candidate(s)")
             all_raw.extend(raw)
+            _p(span * idx / len(chunks))
 
         candidates = _normalize(all_raw, words, duration, log)
         merged = merge_candidates(candidates)
@@ -767,4 +780,5 @@ def score(
     log(f"Selected {n_sel} clip(s) (+{len(clips) - n_sel} alternate(s)) "
         f"from {len(candidates)} candidate(s).")
     write_json(cache, {"signature": sig, "model": model, "clips": clips})
+    _p(1.0)
     return clips

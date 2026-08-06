@@ -162,7 +162,8 @@ def _pad_clamp_box(box: tuple, src_w: int, src_h: int) -> list:
     return [bx, by, bw, bh]
 
 
-def detect_facecam(source: str, duration: float, log: LogFn = null_log) -> dict:
+def detect_facecam(source: str, duration: float, log: LogFn = null_log,
+                   progress=None) -> dict:
     """Sample the whole video and classify the face situation.
 
     Returns ``{"kind": "facecam"|"talking_head"|"none", "box": [x,y,w,h]|None,
@@ -215,6 +216,10 @@ def detect_facecam(source: str, duration: float, log: LogFn = null_log) -> dict:
     n_read = 0
     try:
         for fi, t in enumerate(ts):
+            # The probe is minutes long on a full VOD (FACECAM_MAX_SAMPLES frames
+            # × 5 detections each); report per sample so it isn't a dead bar.
+            if progress:
+                progress(fi / float(len(ts) or 1))
             cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000.0)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -272,6 +277,7 @@ def decide_layout(
     log: LogFn = null_log,
     *,
     force: bool = False,
+    progress=None,
 ) -> dict:
     """Resolve and cache the reframe decision for a gaming video.
 
@@ -289,6 +295,8 @@ def decide_layout(
         cached = load_decision(fingerprint)
         if cached and cached.get("layout_choice") == choice:
             log(f"  layout decision (cached): {cached.get('layout_mode')} (choice={choice})")
+            if progress:
+                progress(1.0)
             return cached
 
     decision = {"detector_version": DETECTOR_VERSION,
@@ -301,7 +309,7 @@ def decide_layout(
         decision["layout_mode"] = "gameplay"
     else:
         # auto or stacked → we need to know where (if anywhere) the facecam is.
-        info = detect_facecam(source, duration, log)
+        info = detect_facecam(source, duration, log, progress=progress)
         decision["facecam_kind"] = info["kind"]
         decision["facecam"] = info["box"]
         if choice == "stacked":
@@ -316,6 +324,8 @@ def decide_layout(
 
     write_json(_layout_cache_path(fingerprint), decision)
     log(f"  layout decision: {decision['layout_mode']} (choice={choice})")
+    if progress:
+        progress(1.0)
     return decision
 
 

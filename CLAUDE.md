@@ -24,6 +24,7 @@ ClipForge/
 ├── ui.py             Gradio interface (UI, review grid, caption studio)
 ├── main.py           CLI + orchestration: analyze() / export_selected() / process()
 ├── config.py         All settings & env loading; runtime-settable modes
+├── console.py        Run console: stage weights, progress/ETA, log → HTML (+ its CSS)
 ├── utils.py          Stdlib-only helpers (fingerprint, logging, ffprobe, Cancelled)
 ├── launcher/clipforge_launcher.py   Source of ClipForge.exe (tiny spawner)
 ├── pipeline/
@@ -286,6 +287,47 @@ in `analyze_fn`).
   length — the overrides apply to *both* podcast and gaming windows via
   `main.analyze(min_seconds/max_seconds/pool_extra)`.
 - `export_fn` collects the kept rows' bounds and runs phase ②.
+
+## Run console (`console.py`)
+One `gr.HTML` (`console_html`, `elem_classes=["run-console"]`) replaced what used
+to be three widgets — a status textbox, a progress slider and a log textbox — that
+each told part of the story and none of it together. `console.py` is **Gradio-free
+and stdlib-only**: it owns the run's state and renders it to HTML, so it is
+testable without booting a server.
+
+- `PHASES` maps a phase → ordered `Stage(key, label, weight)`. Analyze is
+  download 8 / transcribe 44 / layout 8 / score 26 / preview 14; export is a
+  single 100. The keys are exactly what the pipeline passes to `progress(stage,
+  frac)`; an **unknown key is ignored** rather than breaking the bar.
+- **Weights, not stage counts, drive the bar.** Activating a stage closes every
+  earlier one, so a stage the run legitimately skips (the facecam probe outside
+  auto/gaming) hands its share over instead of leaving a permanent gap. The
+  weights of a phase must keep summing to 100.
+- `RunConsole(phase)` takes `.log()` / `.progress()` / `.finish(state, note)` and
+  renders headline, elapsed, ETA, %, stage chips and the log. `classify()` colours
+  a line from its text — `=== 1/3 Download ===` and `ClipForge — …` are the
+  **`step`** form the real pipeline emits (`main.py`), so don't change one side
+  without the other.
+- **Auto-scroll without JS**: the log body is `flex-direction: column-reverse` and
+  `render()` emits lines **newest-first**. A reversed emission order with a normal
+  column would silently show the oldest lines forever.
+- `CONSOLE_CSS` lives next to the markup it styles and is appended to
+  `ui.GLASS_CSS`. `ui.py`'s `.run-console` reset uses `> div:not(.cf-console)` —
+  Gradio renders the HTML string as a **direct child**, so a blanket `> div` reset
+  paints out the console's own background (it did).
+- **`ui._idle()`, not `console.idle_html()`, for status sinks.** The model probe,
+  mode switch and caption preview all report through this one console, and the
+  page-load provider probe takes seconds when a cloud provider is unreachable —
+  it was observed blanking a *running* analyze back to the idle card. `_idle()`
+  returns `gr.update()` (no change) while a run owns the console.
+- `_ACTIVE["console"]` holds the run in flight so `request_stop` can annotate it
+  the moment Stop is pressed (~0.2 s measured) instead of waiting for the pipeline
+  to reach its next cancel checkpoint. Set it when a run starts, clear it in the
+  same place the run finishes.
+- Pipeline side: `download`, `transcribe` (both backends), `layout.detect_facecam`
+  and `score.score` take an optional `progress=` callback; `main.analyze` wraps
+  each in `lambda f: _p("<stage>", f)`. It is optional everywhere — the CLI passes
+  nothing.
 
 ## Caching
 Everything is keyed by the video fingerprint (`<fp>`), under `cache/`:

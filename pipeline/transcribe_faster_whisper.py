@@ -6,7 +6,7 @@ it on every run.
 from __future__ import annotations
 
 import config
-from utils import LogFn, null_log
+from utils import LogFn, null_log, mmss
 
 _MODEL_CACHE: dict = {}
 
@@ -32,7 +32,7 @@ def _get_model():
     return model
 
 
-def _run(model, path: str, use_vad: bool, log: LogFn):
+def _run(model, path: str, use_vad: bool, log: LogFn, progress=None):
     segments, info = model.transcribe(
         path,
         language="en",
@@ -40,6 +40,9 @@ def _run(model, path: str, use_vad: bool, log: LogFn):
         vad_filter=use_vad,
         beam_size=5,
     )
+    # `info` is available before iteration starts, so the media length is known
+    # up front and every segment can be turned into a real completion fraction.
+    total = float(getattr(info, "duration", 0.0) or 0.0)
     words: list[dict] = []
     segs: list[dict] = []
     texts: list[str] = []
@@ -54,20 +57,24 @@ def _run(model, path: str, use_vad: bool, log: LogFn):
                 words.append(
                     {"start": float(w.start), "end": float(w.end), "word": token}
                 )
+        if progress and total > 0:
+            progress(min(1.0, float(seg.end) / total))
         if (i + 1) % 25 == 0:
-            log(f"  … {seg.end:.0f}s transcribed ({len(words)} words)")
+            pos = f"{mmss(seg.end)}/{mmss(total)}" if total else f"{seg.end:.0f}s"
+            log(f"  … {pos} transcribed ({len(words)} words)")
     return info, words, segs, texts
 
 
-def transcribe_faster_whisper(video_path: str, fingerprint: str, log: LogFn = null_log) -> dict:
+def transcribe_faster_whisper(video_path: str, fingerprint: str, log: LogFn = null_log,
+                              progress=None) -> dict:
     model = _get_model()
     log(f"faster-whisper model='{config.faster_whisper_model()}' "
         f"compute='{config.faster_whisper_compute_type()}' (CPU)")
     try:
-        info, words, segs, texts = _run(model, str(video_path), True, log)
+        info, words, segs, texts = _run(model, str(video_path), True, log, progress)
     except Exception as e:  # VAD requires onnxruntime; degrade gracefully.
         log(f"  VAD path failed ({e!r}); retrying without VAD…")
-        info, words, segs, texts = _run(model, str(video_path), False, log)
+        info, words, segs, texts = _run(model, str(video_path), False, log, progress)
 
     return {
         "language": getattr(info, "language", "en"),

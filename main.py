@@ -31,7 +31,8 @@ def _checker(cancel_event):
     return _ck
 
 
-def _resolve_selection(src, transcript: dict, log: LogFn, force: bool = False) -> str:
+def _resolve_selection(src, transcript: dict, log: LogFn, force: bool = False,
+                       progress=None) -> str:
     """Decide podcast vs gaming and record the reframe layout for export.
 
     ``CONTENT_MODE`` may be ``podcast`` / ``gaming`` (explicit) or ``auto``. In
@@ -46,12 +47,12 @@ def _resolve_selection(src, transcript: dict, log: LogFn, force: bool = False) -
         return "podcast"
     if cm == "gaming":
         layout_mod.decide_layout(src.path, src.fingerprint, config.get_layout(),
-                                 duration, log, force=force)
+                                 duration, log, force=force, progress=progress)
         return "gaming"
     # auto: the facecam probe also tells us the content type.
     log("Detecting content type (facecam probe)…")
     decision = layout_mod.decide_layout(src.path, src.fingerprint, config.get_layout(),
-                                        duration, log, force=force)
+                                        duration, log, force=force, progress=progress)
     selection = "podcast" if decision.get("layout_mode") == "speaker" else "gaming"
     log(f"Auto content type → {selection}")
     return selection
@@ -120,15 +121,19 @@ def analyze(
     _ck()
     log("\n=== 1/3 Download ===")
     _p("download", 0.0)
-    src = dl.download(source, log, force=force)
+    src = dl.download(source, log, force=force,
+                      progress=lambda f: _p("download", f))
 
     _ck()
     log("\n=== 2/3 Transcribe ===")
     _p("transcribe", 0.0)
-    transcript = tr.transcribe(src.path, src.fingerprint, log, force=force)
+    transcript = tr.transcribe(src.path, src.fingerprint, log, force=force,
+                               progress=lambda f: _p("transcribe", f))
 
     _ck()
-    selection = _resolve_selection(src, transcript, log, force=force)
+    _p("layout", 0.0)
+    selection = _resolve_selection(src, transcript, log, force=force,
+                                   progress=lambda f: _p("layout", f))
 
     _ck()
     if selection == "gaming":
@@ -158,7 +163,8 @@ def analyze(
         if models is None:
             models = sc.ensure_server(log)
         clips = sc.score(transcript, src.fingerprint, log, force=force,
-                         models=models, cancel_event=cancel_event)
+                         models=models, cancel_event=cancel_event,
+                         progress=lambda f: _p("score", f))
 
     for c in clips:
         c.setdefault("orig_start", c["start"])

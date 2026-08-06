@@ -250,7 +250,9 @@ clips you keep are saved; transient previews of un-kept clips are deleted.
 
 A dark "Liquid Glass" interface: translucent cards over a soft colour mesh. It
 offers file-upload **or** URL input, a **CPU/GPU radio**, a **scoring-model menu**
-(⭐ recommended, 🖥 local, ☁ cloud — see below), live per-stage progress, a log panel, a
+(⭐ recommended, 🖥 local, ☁ cloud — see below), a **run console** — one panel with
+the current stage, a progress bar, elapsed time, a time estimate and the live
+pipeline log, colour-coded so warnings and errors stand out — a
 **🎯 Clip selection panel** (clip count, swappable alternates, min/max clip
 length), a **caption studio** (template + live preview), and a results gallery
 with thumbnails, scores, reasons, and download buttons. The two config panels

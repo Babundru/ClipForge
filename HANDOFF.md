@@ -63,26 +63,27 @@ setup instructions are in `README.md`.
 ```
 ClipForge/
 ├── app.py            133  Desktop app: Gradio server inside a native pywebview window
-├── ui.py            1039  Gradio interface — review grid, caption studio, dark theme
-├── main.py           387  CLI + orchestration: analyze() / export_selected() / process()
-├── config.py         424  Every setting; env loading; runtime-settable modes
+├── ui.py            1260  Gradio interface — review grid, caption studio, dark theme
+├── main.py           409  CLI + orchestration: analyze() / export_selected() / process()
+├── config.py         510  Every setting; env loading; runtime-settable modes
+├── console.py        399  Run console: stage weights, progress/ETA, log → HTML (+ CSS)
 ├── utils.py          172  Stdlib-only helpers (fingerprint, logging, ffprobe, Cancelled)
 ├── launcher/
 │   └── clipforge_launcher.py  82   Source of ClipForge.exe (tiny spawner)
 ├── pipeline/
-│   ├── download.py            125  local file / yt-dlp URL → SourceVideo
+│   ├── download.py            144  local file / yt-dlp URL → SourceVideo
 │   ├── transcribe.py           56  dispatch by COMPUTE_MODE + transcript cache
 │   ├── transcribe_faster_whisper.py  78  CPU backend (medium.en, int8)
 │   ├── transcribe_whisper_cpp.py    102  GPU backend (Vulkan subprocess)
-│   ├── score.py               697  LLM transcript scoring + global re-rank (podcast)
-│   ├── moments.py             475  signal-based moment detection (gaming)
-│   ├── audio.py               267  16 kHz WAV, loudness envelope, review strip
+│   ├── score.py               784  LLM transcript scoring + global re-rank (podcast)
+│   ├── moments.py             478  signal-based moment detection (gaming)
+│   ├── audio.py               395  16 kHz WAV, loudness envelope, review timeline
 │   ├── chat.py                255  optional chat-reaction OCR (gaming, opt-in)
-│   ├── layout.py              424  facecam detection + stacked/gameplay layouts
+│   ├── layout.py              434  facecam detection + stacked/gameplay layouts
 │   ├── reframe.py             419  MediaPipe face-tracking 9:16 crop
-│   ├── captions.py            462  ASS caption templates + animations
+│   ├── captions.py            496  ASS caption templates + animations
 │   ├── preview.py             154  raw + captioned 480p review previews
-│   └── export.py              438  encode + metadata.json + thumbnails
+│   └── export.py              441  encode + metadata.json + thumbnails
 ├── prompts/                        scoring.md, rerank.md, titling_gaming.md
 ├── scripts/                        install_whisper_cpp.{ps1,sh}, build_exe.ps1, make_icon.py
 ├── assets/                         app icon (.ico/.png)
@@ -242,6 +243,22 @@ single-frame preview. Both config panels start collapsed so the primary action
 stays above the fold; the Results card stays hidden until an export produces
 something. A red ⏹ Stop cancels either phase.
 
+**The run console** (`console.py`) is the panel next to the controls, and it is
+the whole answer to "what is it doing right now". One card shows the phase, the
+active stage, a weighted progress bar, elapsed time, a time estimate, a chip per
+stage that ticks off as it completes with the seconds it took, and the live
+pipeline log — colour-coded, so a warning or an error is visible without reading
+every line. It replaced a status textbox, a progress slider and a log textbox
+that each told part of the story and none of it together.
+
+Two things worth knowing about it. The bar is driven by **per-stage weights**
+(transcribe is 44% of an analyze, download 8%), not by counting stages, so the
+percentage tracks real time rather than jumping; a stage that is legitimately
+skipped hands its share on instead of leaving a gap. And ⏹ Stop is acknowledged
+in the console **immediately** (~0.2 s), not when the pipeline next reaches a
+cancel checkpoint — the run then ends in a distinct *Stopped* state, amber, not
+dressed up as an error.
+
 ### 4.8 Desktop app
 `app.py` boots the Gradio server without blocking and shows it in a **pywebview**
 window (Edge WebView2 — Chromium, so the glass CSS, uploads and h264 playback all
@@ -275,8 +292,9 @@ Everything is keyed by the video fingerprint under `cache/`:
 
 ## 5. What changed in this session
 
-Five commits on top of the initial import, totalling **18 files changed,
-+1761 / −619** (measured `1facdd7..4a0ab4f`, i.e. excluding this document).
+Eight commits on top of the initial import, totalling **18 files changed,
++2423 / −670** (measured `1facdd7..HEAD`, i.e. excluding this document), plus the
+uncommitted run-console work described at the end.
 
 ### `2d25b8b` — docs: refresh CLAUDE.md
 Re-verified the assistant guide against every module. Added a repo map, the
@@ -343,6 +361,58 @@ talking** (i.e. *below* it) to **13.9×** it. End to end — before: both quiet
 moments missed entirely, 5 of 6 clips were background noise scoring 100. After:
 all four planted moments in rank order, zero background clips.
 
+### `4fd72d4` — clickable context timeline in the review editor
+Editing a clip was blind beyond its own boundaries: the card showed a preview of
+exactly `[start, end]` and an energy strip of exactly `[start, end]`, so there
+was no way to see that the sentence carried on one second past the end. Each card
+now draws `[start−pad, end+pad]` (±30 s, adjustable): energy across the window,
+the clip bright and the padding dimmed, edge markers, a speech row, mm:ss labels.
+**Click it and the nearer edge moves there**; ▶ +context plays the padded window.
+
+The click mapping was the part worth verifying: `gr.Image.select` reports
+`evt.index` in the **image's own pixels**, not the displayed CSS size. Confirmed
+in a browser — a click 25% across a 900 px image displayed at 535 px reports
+x=225, and the resulting Start landed at 494.9 s against an expected 495.0 s.
+`audio.timeline_time_at` is the exact inverse of the renderer's t→x mapping, and
+one `_apply_edge` clamps for both the clicks and the steppers so they can't drift.
+
+### `fb52712` — selectable scoring models (local + cloud) + two algorithmic fixes
+`config.PROVIDERS` maps a provider id → base URL + API-key env var + curated
+recommendations (LM Studio, Ollama, OpenAI, Anthropic, Groq, OpenRouter,
+DeepSeek). They all speak the OpenAI chat API, so only `base_url`/key change.
+Model specs became `provider:id`; `config.split_model()` splits on a **known
+provider prefix only**, so Ollama tags (`qwen2.5:14b`) and OpenRouter paths
+survive, and every pre-existing bare id still means LM Studio.
+
+**Local stays the default deliberately.** The menu only ever auto-selects a local
+model; with none running it selects nothing and says so, rather than quietly
+falling back to a reachable cloud model and shipping the transcript off the
+machine. Picking a cloud model is an explicit act and the status line says what
+it means.
+
+The two algorithmic fixes: caption word lookup became a bisect over a prebuilt
+index (`build_word_index`/`words_in_range`, 47× faster on the render hot path),
+and the gaming spike anchor moved from the 95th to the 99th percentile — at p95,
+5% of every signal's bins saturate at 1.0, which is enough for background chatter
+to tie with real peaks (155 background bins over 20 min crossed the floor; at p99,
+zero).
+
+### Uncommitted at handoff — the run console (`console.py`)
+Status, progress and log were three widgets telling three fractions of one story.
+`console.py` replaces them with a single rendered panel (see §4.7) and is
+Gradio-free and stdlib-only, so its state machine is testable without a server.
+`download`, both transcribe backends, `layout.detect_facecam` and `score.score`
+gained an optional `progress=` callback that `main.analyze` wires to a stage key;
+the CLI passes nothing and is unaffected.
+
+Two bugs were found and fixed while verifying it in a browser. The `.run-console`
+CSS reset used a blanket `> div`, which painted out the console's own background
+— Gradio renders the HTML string as a *direct* child, so the reset has to exclude
+`.cf-console`. And the page-load model probe, which reports through the same
+console, was observed **blanking a running analyze back to the idle card**: it
+takes seconds whenever a configured cloud provider is unreachable. `ui._idle()`
+now returns a no-op update while a run owns the console.
+
 ---
 
 ## 6. Configuration
@@ -380,6 +450,12 @@ This is the part most worth being precise about.
 (`rgb(8,10,16)`), the review grid renders, energy strips render, titles are
 editable, a `−5s` trim moves Start `62 → 57` with the duration line, summary
 total and strip all updating live, and dropdowns still open above the glass.
+Also in a browser: the timeline click mapping (§5, `4fd72d4`), the model menu
+(nothing auto-selected with no local server, cloud picks warned about), and the
+run console — a stubbed analyze streaming 15%→100% with the stage chips ticking
+over, the log growing and colour-coding a warning, the ETA appearing, and a run
+that ends *Stopped* 0.18 s after ⏹ Stop is pressed. A model probe fired
+deliberately mid-run no longer blanks the console.
 
 **Verified by scripted checks** (no model or ffmpeg needed): the export render
 signature reacts to bounds/style/captions/layout/codec, and the re-export flow
@@ -388,7 +464,12 @@ pre-change code*, so the test discriminates. The encode threading survives
 cancel, producer exceptions and broken pipes with no thread leaks. The re-rank
 applies full answers, rejects partial ones, keeps originals on garbage, doesn't
 grow retry prompts, and honours cancellation. Prompt placeholders all resolve and
-every documented example parses with the real parser. The gaming rebalance
+every documented example parses with the real parser. Provider specs round-trip
+(bare ids still mean LM Studio, Ollama tags and OpenRouter paths survive). The
+console's stage weights sum to 100, progress never goes backwards, a skipped
+stage hands its weight on, the log renders newest-first and is capped and
+HTML-escaped, every severity `classify()` emits has a CSS rule, and each terminal
+state (done / error / stopped) renders distinctly. The gaming rebalance
 measurements in §5.
 
 **NOT verified — the important caveat.** Nothing here has run against real video.
@@ -419,10 +500,15 @@ machine.
 3. **Tune signal weights against real footage** if gaming over- or under-selects.
    `SIGNAL_WEIGHT_SPEECH` up if quiet storytelling is skipped;
    `SIGNAL_WEIGHT_LOUDNESS` up if you only want big reactions.
-4. **Consider a small test suite.** The scripted checks written this session were
-   throwaway scratch files and are gone. The three worth keeping permanently are
-   the re-export signature test, the encode-threading test and the prompt
-   conformance test — all run without ffmpeg or a model.
+4. **Watch the run console's stage weights on a real video.** They were set from
+   expected cost (transcribe 44%, score 26%), not measured — if the bar visibly
+   stalls or races on the owner's hardware, the numbers in `console.PHASES` are
+   the one place to change, and they only have to keep summing to 100.
+5. **Consider a small test suite.** The scripted checks written this session were
+   throwaway scratch files and are gone. The four worth keeping permanently are
+   the re-export signature test, the encode-threading test, the prompt
+   conformance test and the console state-machine test — all run without ffmpeg
+   or a model.
 
 ---
 

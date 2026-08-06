@@ -7,12 +7,21 @@ word-level timestamps directly from the segment offsets — no token merging.
 from __future__ import annotations
 
 import json
+import re
+import subprocess
+from collections import deque
 from pathlib import Path
 
 import config
-from utils import LogFn, null_log, run_command
+from utils import LogFn, null_log, mmss
 
 from . import audio as audio_mod
+
+# whisper-cli prints each result segment as `[HH:MM:SS.mmm --> HH:MM:SS.mmm]  text`
+# while it works. That end timestamp, against the known WAV length, is a free and
+# flag-free progress signal — the alternative (--print-progress) would mean adding
+# a CLI flag that an older build might reject and fail the whole run over.
+_SEG_END_RE = re.compile(r"-->\s*(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]")
 
 
 def _group_segments(words: list[dict], max_words: int = 14) -> list[dict]:
@@ -61,7 +70,52 @@ def _parse(data: dict) -> dict:
     }
 
 
-def transcribe_whisper_cpp(video_path: str, fingerprint: str, log: LogFn = null_log) -> dict:
+def _run_cli(cmd: list[str], total_seconds: float, log: LogFn, progress=None) -> None:
+    """Run whisper-cli, streaming its output for progress instead of blocking.
+
+    ``--max-len 1`` makes the CLI emit one line per *word*, so the output is far
+    too chatty to forward verbatim: only a throttled position line goes to the log,
+    while every parsed timestamp updates the progress bar. stderr is merged into
+    stdout so a single reader can't deadlock on a full pipe, and the last lines are
+    kept to explain a non-zero exit.
+    """
+    log(f"$ {' '.join(str(c) for c in cmd)}")
+    proc = subprocess.Popen(
+        [str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    tail: deque = deque(maxlen=40)
+    logged_at = 0.0
+    try:
+        for raw in proc.stdout:  # type: ignore[union-attr]
+            line = raw.rstrip()
+            if not line:
+                continue
+            tail.append(line)
+            m = _SEG_END_RE.search(line)
+            if not m:
+                continue
+            pos = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                   + int(m.group(3)) + int(m.group(4)) / 1000.0)
+            if total_seconds > 0:
+                if progress:
+                    progress(min(1.0, pos / total_seconds))
+                # One line per 30 s of audio: enough to see it moving, few enough
+                # to leave room in the console for everything else.
+                if pos - logged_at >= 30.0:
+                    logged_at = pos
+                    log(f"  … {mmss(pos)}/{mmss(total_seconds)} transcribed")
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(
+            f"whisper.cpp failed (exit {rc}):\n" + "\n".join(tail)[-2000:])
+
+
+def transcribe_whisper_cpp(video_path: str, fingerprint: str, log: LogFn = null_log,
+                           progress=None) -> dict:
     binary = config.whisper_cpp_bin()
     model = config.whisper_model_path()
     if not Path(binary).exists():
@@ -79,12 +133,14 @@ def transcribe_whisper_cpp(video_path: str, fingerprint: str, log: LogFn = null_
     out_prefix = config.CACHE_DIR / f"{fingerprint}.whispercpp"
     out_json = Path(str(out_prefix) + ".json")
 
-    log(f"whisper.cpp: {Path(binary).name} on {wav.name} (Vulkan auto-offload)")
-    run_command(
+    total = audio_mod.wav_duration(wav)
+    log(f"whisper.cpp: {Path(binary).name} on {wav.name} "
+        f"({mmss(total)} of audio, Vulkan auto-offload)")
+    _run_cli(
         [binary, "-m", str(model), "-f", str(wav),
          "-l", "en", "-oj", "-of", str(out_prefix),
          "--max-len", "1", "--split-on-word"],
-        log=log, capture=True,
+        total, log, progress,
     )
 
     if not out_json.exists():

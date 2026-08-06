@@ -45,6 +45,21 @@ def extract_pcm16k(video_path: str, fingerprint: str, log: LogFn = null_log) -> 
     return wav
 
 
+def wav_duration(wav_path: str | Path) -> float:
+    """Length of a PCM WAV in seconds, straight from its header (0.0 if unreadable).
+
+    Cheap enough to call inline: it reads the header, not the samples. The
+    whisper.cpp backend uses it to turn streamed segment timestamps into a
+    completion fraction.
+    """
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate() or 0
+            return wf.getnframes() / float(rate) if rate else 0.0
+    except (wave.Error, OSError, ValueError):
+        return 0.0
+
+
 # ---------------------------------------------------------------------------
 # Loudness envelope
 # ---------------------------------------------------------------------------

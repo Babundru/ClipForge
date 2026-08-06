@@ -26,6 +26,7 @@ import time
 import gradio as gr
 
 import config
+import console
 import main
 from utils import Cancelled, mmss
 from pipeline import audio as au
@@ -40,15 +41,34 @@ NUDGE_STEPS = (-5.0, -1.0, 1.0, 5.0)
 
 # Set by the Stop button; the pipeline checks it between stages/clips/frames.
 _CANCEL = threading.Event()
+# The console of the run in flight, so Stop can acknowledge itself immediately
+# instead of waiting for the pipeline to reach its next checkpoint.
+_ACTIVE: dict = {"console": None}
 
 
 def request_stop() -> str:
     _CANCEL.set()
-    return "⏹ Stopping… (halts at the next step)"
+    rc = _ACTIVE.get("console")
+    if rc is not None:
+        rc.note = "⏹ Stopping at the next checkpoint…"
+        rc.log("⏹ Stop requested.")
+        return rc.render()
+    return console.idle_html("⏹ Stopping…")
 
-# Map pipeline stages onto an overall 0–100% progress bar (per phase): (base, span)
-_ANALYZE_STAGE = {"download": (0, 10), "transcribe": (10, 40), "score": (50, 25), "preview": (75, 25)}
-_EXPORT_STAGE = {"export": (0, 100), "done": (100, 0)}
+
+def _idle(message: str):
+    """Console HTML for a one-off status line — unless a run is streaming.
+
+    Every status sink (model probe, mode switch, caption preview) reports through
+    the same console as the pipeline. Those handlers can land *mid-run*: the
+    page-load provider probe takes seconds whenever a configured cloud provider
+    is unreachable, and it was observed blanking a running analyze back to the
+    idle card. When a run owns the console, leave it alone.
+    """
+    rc = _ACTIVE.get("console")
+    if rc is not None and rc.state == "running":
+        return gr.update()
+    return console.idle_html(message)
 
 _FONTS = ["Arial", "Arial Black", "Impact", "Comic Sans MS", "Verdana",
           "Georgia", "Tahoma", "Times New Roman", "Montserrat", "Bebas Neue"]
@@ -231,15 +251,16 @@ body::after{
 .gradio-container ul[role="listbox"] li[aria-selected="true"],
 .gradio-container .options li.selected{ background:rgba(59,157,255,0.26) !important; }
 
-/* log (deepest layer of glass) */
-.logbox textarea{
-  background:rgba(4,6,11,0.72) !important; color:#a9d8ff !important;
-  font-family:ui-monospace,Menlo,Consolas,monospace !important; font-size:12.5px !important;
-  border:1px solid rgba(255,255,255,0.10) !important; border-radius:14px !important; }
-/* status line reads as a chip rather than a bare input */
-.statusbox textarea, .statusbox input{
-  background:rgba(255,255,255,0.06) !important; color:#d7e6ff !important;
-  font-weight:600 !important; }
+/* Run console: the gr.HTML wrapper must contribute NO chrome of its own — the
+   console draws its own card (see console.CONSOLE_CSS, appended below), and a
+   second Gradio border around it reads as a box in a box. */
+.run-console{
+  background:transparent !important; border:none !important;
+  box-shadow:none !important; padding:0 !important; overflow:visible !important; }
+/* `:not(.cf-console)` matters: Gradio renders the HTML string as a DIRECT child
+   here, so a blanket `> div` reset paints out the console's own background. */
+.run-console > div:not(.cf-console){ background:transparent !important;
+  border:none !important; padding:0 !important; }
 
 /* Gradio's own footer is noise inside the desktop window */
 footer, .gradio-container footer{ display:none !important; }
@@ -285,7 +306,7 @@ footer, .gradio-container footer{ display:none !important; }
 .nudge-row button{ padding:4px 2px !important; font-size:12.5px !important; }
 .nudge-label p{ margin:0 !important; font-size:12.5px !important; color:#98a1b5 !important;
   min-width:42px; text-align:right; }
-"""
+""" + console.CONSOLE_CSS
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +364,7 @@ def _model_choices() -> tuple:
 
 def fetch_models():
     choices, value, status = _model_choices()
-    return gr.update(choices=choices, value=value), status
+    return gr.update(choices=choices, value=value), _idle(status)
 
 
 def on_model_change(spec: str) -> str:
@@ -354,17 +375,18 @@ def on_model_change(spec: str) -> str:
     pid, mid = config.split_model(spec)
     provider = config.PROVIDERS.get(pid)
     if provider and not provider.local:
-        return (f"☁ Using {provider.label} · {mid} — transcript text will be sent "
-                f"to {provider.label}. Pick a 🖥 local model to keep everything "
-                f"on this machine.")
-    return f"🖥 Using {provider.label if provider else pid} · {mid} — stays on this machine."
+        return _idle(
+            f"☁ Using {provider.label} · {mid} — transcript text will be sent to "
+            f"{provider.label}. Pick a 🖥 local model to keep everything local.")
+    return _idle(
+        f"🖥 Using {provider.label if provider else pid} · {mid} — stays on this machine.")
 
 
 def on_mode_change(mode: str) -> str:
     config.set_compute_mode(mode)
     enc = "h264_amf (AMD GPU)" if mode == "gpu" else "libx264 (CPU)"
     tx = "whisper.cpp (Vulkan)" if mode == "gpu" else "faster-whisper (CPU)"
-    return f"Mode → {mode}: transcribe with {tx}, encode with {enc}."
+    return _idle(f"Mode → {mode}: transcribe with {tx}, encode with {enc}.")
 
 
 # ---------------------------------------------------------------------------
@@ -427,11 +449,10 @@ def _pct(stage_map, stage, frac):
 def analyze_fn(url, file_path, mode, content_mode, layout, model,
                top_n, alternates, auto_len, min_len, max_len, force):
     """Phase ①: download → transcribe → select clips (+ raw previews). No export.
-    Outputs: log, status, progress, clips_state, src_state, transcript_state,
-    loudness_state."""
+    Outputs: console html, clips_state, src_state, transcript_state, loudness_state."""
     source = (url or "").strip() or (file_path or None)
     if not source:
-        yield "Provide a URL or upload a video file.", "idle", 0, [], None, None, None
+        yield console.idle_html("Provide a URL or upload a video file."), [], None, None, None
         return
     config.set_compute_mode(mode)
     config.set_content_mode(content_mode)
@@ -444,6 +465,8 @@ def analyze_fn(url, file_path, mode, content_mode, layout, model,
     _CANCEL.clear()
     q: "queue.Queue" = queue.Queue()
     holder: dict = {}
+    rc = console.RunConsole("analyze")
+    _ACTIVE["console"] = rc
 
     def log(m): q.put(("log", str(m)))
     def prog(stage, frac): q.put(("prog", (stage, frac)))
@@ -466,46 +489,49 @@ def analyze_fn(url, file_path, mode, content_mode, layout, model,
             q.put(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
-    lines: list[str] = []
-    out_log, status, pct = "", "starting…", 0
+    yield rc.render(), [], None, None, None
+    last = 0.0
     while True:
         kind, payload = q.get()
         if kind == "log":
-            lines.append(payload)
-            if len(lines) > 500:  # cap the buffer itself, not just the display
-                del lines[: len(lines) - 500]
-            out_log = "\n".join(lines)
-            yield out_log, status, pct, [], None, None, None
+            rc.log(payload)
         elif kind == "prog":
-            stage, frac = payload
-            status = f"{stage} — {int(frac * 100)}%"
-            pct = _pct(_ANALYZE_STAGE, stage, frac)
-            yield out_log, status, pct, [], None, None, None
+            rc.progress(*payload)
         elif kind == "done":
             break
+        # Re-rendering on every single line is wasted work when ffmpeg is chatty;
+        # a few frames a second reads as live and costs a fraction of the effort.
+        now = time.monotonic()
+        if now - last >= 0.2:
+            last = now
+            yield rc.render(), [], None, None, None
 
+    _ACTIVE["console"] = None
     if "error" in holder:
         err = holder["error"]
         stopped = isinstance(err, Cancelled)
-        tag = "⏹ Stopped." if stopped else f"❌ FAILED: {err}"
-        yield (out_log + "\n\n" + tag, ("stopped" if stopped else "error"),
-               pct, [], None, None, None)
+        rc.finish("stopped" if stopped else "error",
+                  "Stopped by user." if stopped else str(err))
+        yield rc.render(), [], None, None, None
         return
 
     data = holder.get("data", {}) or {}
     clips = data.get("clips", [])
     n_sel = sum(1 for c in clips if c.get("selected", True))
     n_alt = len(clips) - n_sel
-    alt_txt = f" + {n_alt} alternate(s)" if n_alt else ""
-    msg = (f"✅ {n_sel} clip(s){alt_txt} found — review & edit below, then export"
-           if clips else "No clips found. Try another video/model or tune the prompt.")
-    yield (out_log, msg, 100, clips, data.get("src"), data.get("transcript"),
+    if clips:
+        note = (f"{n_sel} clip(s)" + (f" + {n_alt} alternate(s)" if n_alt else "")
+                + " — review & edit below, then export")
+    else:
+        note = "No clips found. Try another video/model or tune the prompt."
+    rc.finish("done", note)
+    yield (rc.render(), clips, data.get("src"), data.get("transcript"),
            data.get("loudness"))
 
 
 def export_fn(src, transcript, clips, use_caps, force, *rest):
     """Phase ②: reframe + caption + encode the kept/edited clips.
-    Outputs: log, status, progress, gallery, files, results_md."""
+    Outputs: console html, gallery, files, results_md, results_section."""
     M = MAX_SLOTS
     keeps, starts, ends, titles = (rest[0:M], rest[M:2 * M],
                                    rest[2 * M:3 * M], rest[3 * M:4 * M])
@@ -513,7 +539,7 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
      words, upper, bold, outline) = rest[4 * M:4 * M + 11]
 
     if not src or not clips:
-        yield "Run ① Find clips first.", "idle", 0, [], None, "", gr.update()
+        yield console.idle_html("Run ① Find clips first."), [], None, "", gr.update()
         return
     selected = []
     for i, c in enumerate(clips):
@@ -528,8 +554,8 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
                 cc["title"] = str(titles[i]).strip()
             selected.append(cc)
     if not selected:
-        yield ("No clips kept — tick 'Keep' on at least one clip.", "idle", 0, [], None,
-               "", gr.update())
+        yield (console.idle_html("No clips kept — tick 'Keep' on at least one."),
+               [], None, "", gr.update())
         return
 
     overrides = _overrides(font, size, vpos, animation, hl_color, text_color,
@@ -537,6 +563,8 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
     _CANCEL.clear()
     q: "queue.Queue" = queue.Queue()
     holder: dict = {}
+    rc = console.RunConsole("export")
+    _ACTIVE["console"] = rc
 
     def log(m): q.put(("log", str(m)))
     def prog(stage, frac): q.put(("prog", (stage, frac)))
@@ -554,34 +582,30 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
             q.put(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
-    lines: list[str] = []
-    out_log, status, pct = "", f"exporting {len(selected)} clip(s)…", 0
+    rc.log(f"Exporting {len(selected)} clip(s)…")
+    yield rc.render(), gr.update(), gr.update(), gr.update(), gr.update()
+    last = 0.0
     while True:
         kind, payload = q.get()
         if kind == "log":
-            lines.append(payload)
-            if len(lines) > 500:  # cap the buffer itself, not just the display
-                del lines[: len(lines) - 500]
-            out_log = "\n".join(lines)
-            yield (out_log, status, pct, gr.update(), gr.update(), gr.update(),
-                   gr.update())
+            rc.log(payload)
         elif kind == "prog":
-            stage, frac = payload
-            status = f"{stage} — {int(frac * 100)}%"
-            pct = _pct(_EXPORT_STAGE, stage, frac)
-            yield (out_log, status, pct, gr.update(), gr.update(), gr.update(),
-                   gr.update())
+            rc.progress(*payload)
         elif kind == "done":
             break
+        now = time.monotonic()
+        if now - last >= 0.2:
+            last = now
+            yield rc.render(), gr.update(), gr.update(), gr.update(), gr.update()
 
+    _ACTIVE["console"] = None
     if "error" in holder:
         err = holder["error"]
-        if isinstance(err, Cancelled):
-            yield (out_log + "\n\n⏹ Stopped by user.", "stopped", pct, [], None,
-                   "_Stopped by user._", gr.update())
-        else:
-            yield (out_log + f"\n\n❌ FAILED: {err}", "error", pct, [], None,
-                   f"**Failed:** {err}", gr.update())
+        stopped = isinstance(err, Cancelled)
+        rc.finish("stopped" if stopped else "error",
+                  "Stopped by user." if stopped else str(err))
+        yield (rc.render(), [], None,
+               "_Stopped._" if stopped else f"**Failed:** {err}", gr.update())
         return
 
     result = holder.get("result", {}) or {}
@@ -589,8 +613,9 @@ def export_fn(src, transcript, clips, use_caps, force, *rest):
     gallery = [(c["thumbnail_path"], f"#{c['rank']} · {c['score']} · {c['title']}")
                for c in rclips if c.get("thumbnail_path")]
     files = [c["path"] for c in rclips if c.get("path")]
-    yield (out_log, f"done — exported {len(rclips)} clip(s)", 100, gallery, files,
-           _results_md(rclips), gr.update(visible=True))
+    rc.finish("done", f"{len(rclips)} clip(s) exported → {result.get('output_dir')}")
+    yield (rc.render(), gallery, files, _results_md(rclips),
+           gr.update(visible=True))
 
 
 def _clip_preview(src, start, end):
@@ -610,20 +635,21 @@ def _captioned_preview(src, transcript, start, end, *caption_values):
     the caption studio — the export is the only other way to see it.
     """
     if not src:
-        return gr.update(), "Run ① Find clips first."
+        return gr.update(), _idle("Run ① Find clips first.")
     template, rest = caption_values[0], caption_values[1:]
     style = cap.resolve_style(template, _overrides(*rest))
     words = (transcript or {}).get("words") or []
     if not words:
-        return gr.update(), "No transcript words — nothing to caption."
+        return gr.update(), _idle("No transcript words — nothing to caption.")
     try:
         out = pv.extract_captioned_clip(
             src.path, float(start), float(end), src.fingerprint, words, style)
     except Exception as e:
-        return gr.update(), f"⚠️ Captioned preview failed: {e}"
+        return gr.update(), _idle(f"⚠️ Captioned preview failed: {e}")
     if not out:
-        return gr.update(), "No speech in this window — nothing to caption."
-    return out, f"🎬 Captioned preview ({style.name}) — 9:16, centre-cropped."
+        return gr.update(), _idle("No speech in this window — nothing to caption.")
+    return out, _idle(
+        f"🎬 Captioned preview ({style.name}) — 9:16, centre-cropped.")
 
 
 def _dur_md(start, end) -> str:
@@ -995,11 +1021,10 @@ def build_demo() -> "gr.Blocks":
                     preview_img = gr.Image(label="Live caption preview", height=300)
 
             with gr.Column(scale=1, elem_classes=["glass-card"]):
-                status = gr.Textbox(label="Status", value="idle", interactive=False,
-                                    elem_classes=["statusbox"])
-                progress = gr.Slider(0, 100, value=0, label="Overall progress", interactive=False)
-                log = gr.Textbox(label="Log", lines=22, max_lines=22,
-                                 interactive=False, autoscroll=True, elem_classes=["logbox"])
+                # One live console instead of a status line, a fake progress
+                # slider and an undifferentiated log box (see console.py).
+                console_html = gr.HTML(console.idle_html(),
+                                       elem_classes=["run-console"])
 
         # ---- ② Review: preview raw cuts, trim length, cut clips, then export ----
         clip_rows = []
@@ -1088,14 +1113,14 @@ def build_demo() -> "gr.Blocks":
                            text_color, words, upper, bold, outline]
 
         # Events
-        demo.load(fetch_models, outputs=[model, status])
+        demo.load(fetch_models, outputs=[model, console_html])
         demo.load(preview_caption, inputs=caption_controls, outputs=preview_img)
-        refresh.click(fetch_models, outputs=[model, status])
+        refresh.click(fetch_models, outputs=[model, console_html])
         # `.input` (not `.change`): fetch_models refills this dropdown
         # programmatically, and .change would fire then too, clobbering the
         # status line it had just written.
-        model.input(on_model_change, inputs=model, outputs=status, queue=False)
-        mode.change(on_mode_change, inputs=mode, outputs=status)
+        model.input(on_model_change, inputs=model, outputs=console_html, queue=False)
+        mode.change(on_mode_change, inputs=mode, outputs=console_html)
 
         # Live caption preview: re-render whenever any caption setting changes.
         # Dropdowns/colours/checkboxes fire on change; sliders fire on release so
@@ -1127,7 +1152,7 @@ def build_demo() -> "gr.Blocks":
             analyze_fn,
             inputs=[url, file_in, mode, content_mode, layout, model,
                     top_n, alternates, auto_len, min_len, max_len, force],
-            outputs=[log, status, progress, clips_state, src_state, transcript_state,
+            outputs=[console_html, clips_state, src_state, transcript_state,
                      loudness_state],
         ).then(populate_slots,
                inputs=[clips_state, transcript_state, loudness_state, src_state,
@@ -1171,7 +1196,7 @@ def build_demo() -> "gr.Blocks":
             r["capprev"].click(
                 _captioned_preview,
                 inputs=[src_state, transcript_state, r["start"], r["end"]] + caption_controls,
-                outputs=[r["vid"], status])
+                outputs=[r["vid"], console_html])
             _wire_after_trim(
                 r["reset"].click(_make_reset(i), inputs=[clips_state],
                                  outputs=[r["start"], r["end"], r["dur"]], queue=False)
@@ -1220,12 +1245,12 @@ def build_demo() -> "gr.Blocks":
         export_inputs += keeps + starts + ends + titles
         export_inputs += caption_controls
         export_btn.click(export_fn, inputs=export_inputs,
-                         outputs=[log, status, progress, gallery, files, results_md,
+                         outputs=[console_html, gallery, files, results_md,
                                   results_section])
 
         # Stop (queue=False so it fires immediately and the pipeline aborts).
         for _stop in (stop_btn, stop_btn2):
-            _stop.click(request_stop, outputs=[status], queue=False)
+            _stop.click(request_stop, outputs=[console_html], queue=False)
     return demo
 
 
